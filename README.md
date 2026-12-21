@@ -45,7 +45,8 @@ openwebui-user-memory-filter/
 ├── docker/
 │   └── user-memory-pgvector.yml   # The database stack: PostgreSQL 16 + pgvector, and optional pgAdmin
 ├── tests/
-│   └── test_pii_engine.py       # Offline test of the PII engines and one background update
+│   ├── test_pii_engine.py       # Offline test of the PII engines and one background update
+│   └── test_failure_notices.py  # Offline test: every failure reaches the chat as an error notification
 └── docs/                        # One file per subject, see Documentation below
 ```
 
@@ -105,7 +106,7 @@ Install the action and the settings panel: [docs/memory-management-action.md](do
 | [docs/memory-management-action.md](docs/memory-management-action.md) | The action button under replies and the panel's server side |
 | [docs/comparison-with-built-in-memories.md](docs/comparison-with-built-in-memories.md) | This filter next to Open WebUI's built-in Memories |
 | [docs/testing.md](docs/testing.md) | Database checks, the offline PII test, watching the log |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and what the log shows |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | The error notifications the filter shows in chat, common problems and what the log shows |
 | [docs/history.md](docs/history.md) | Dated history and measurements |
 | [prompt/INSTRUCTIONS.md](prompt/INSTRUCTIONS.md) | Extraction model setup walkthrough |
 

@@ -31,6 +31,17 @@ docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_pii_engine.py
 # (importing the filter imports open_webui, whose startup logging appears first; the read-only static-file errors are harmless)
 ```
 
+## Failure notification offline test
+`tests/test_failure_notices.py` fakes the extraction model, the database and the user lookup and checks that every failure of
+the update and of the recall reaches the user as one error notification with the reason (also with `show_status` off), and that
+a turn with nothing to store shows none. Same way to run:
+
+```
+docker cp filter/user_memory_filter.py open-webui:/tmp/ && docker cp tests/test_failure_notices.py open-webui:/tmp/
+docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_failure_notices.py /tmp/user_memory_filter.py   # ends with OK: failure notifications
+# (the tracebacks printed before the last line are the failures the test provokes)
+```
+
 ## Watch it work
 
 ```bash

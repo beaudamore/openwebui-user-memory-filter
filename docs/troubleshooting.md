@@ -1,5 +1,30 @@
 # Troubleshooting
 
+**A red "Memory: ..." notification appears in the chat**
+
+The filter shows an error notification whenever it fails, whatever the `show_status` valves say:
+
+| Notification starts with | Meaning |
+|---|---|
+| `Memory: nothing was saved from this message: ...` | The background update after the reply failed. No fact was written for that message. |
+| `Memory: your memories were NOT loaded for this message: ...` | Recall failed before the reply. The model answered without your stored facts. |
+
+For an admin, the text after the colon is the reason. Other users are told to ask their administrator, because the reason can
+name hosts, ports and model ids. The reason is always in the server log (`docker logs open-webui 2>&1 | grep "User Memory"`).
+A turn with nothing worth storing is not a failure and shows nothing.
+
+**`... the extraction model 'memory-manager' failed: HTTPException: 404: Model '' was not found`**
+
+The `memory-manager` workspace model points at a base model that no connection is serving (for example after the chat
+model was swapped). Open **Workspace > Models > memory-manager** and set its base model to one that is running.
+Messages sent while this error showed were not stored and are not re-read later.
+
+**`... writing the facts took longer than 360 s`**
+
+Storing the facts (embedding them, then the database write) ran out of time three times in a row (limits 60 s, 180 s,
+360 s; a failed attempt writes nothing and is logged as `Writing the facts took longer than N s - nothing written`). Nothing was written for that message. Check that the
+`user-memory-pgvector` container and the embedding model answer.
+
 **`ImportError: no pq wrapper available`**
 ```bash
 pip install "psycopg[binary]"

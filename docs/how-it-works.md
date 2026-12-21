@@ -1,6 +1,6 @@
 # How it works
 
-Current as of filter v8.4.
+Current as of filter v8.6.
 
 **Inlet** (before the chat model sees the request; no model call):
 1. First use only: open the store, create the extension/tables, and check the stored embedding model and
@@ -25,6 +25,11 @@ on most turns and the reply is `{"facts": []}`. Each change is embedded (`subjec
 removal is a `DELETE`; a new `(type, subject)` whose embedding is ≥ `dedupe_threshold` similar to an existing fact of
 the same type is applied to that row instead (logged as *merged*); otherwise `INSERT ... ON CONFLICT` writes value,
 sentiment, confidence and embedding only when something differs. Empty or unparseable replies write nothing.
+Storing the changes (embedding the facts, then one database transaction) has a time limit of 60 s; an attempt that runs
+out of time has written nothing and is tried again with 180 s, then 360 s.
+Any failure in the task (the model call, its timeout, an unusable reply, the database write) writes nothing and is shown in the
+chat as an error notification with the reason; a failed recall in the inlet is shown the same way
+([troubleshooting.md](troubleshooting.md)).
 A per-user lock serialises the task with the next inlet: the inlet waits up to 30 s for a running extraction, then
 recalls without that turn's new facts. The extraction model call is given 300 s; after that the turn's update is
 skipped. The filter's own log lines never contain the extraction model's reply or the text a PII check matched (Open WebUI

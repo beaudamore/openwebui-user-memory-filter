@@ -1,8 +1,8 @@
 """
 title: User Memory
 author: beaudamore
-date: 2026-11-23
-version: 8.4
+date: 2026-12-21
+version: 8.6
 license: MIT
 description: Per-user fact memory on PostgreSQL + pgvector. Inlet embeds the recent chat and gives the model the nearest facts, each with its sentiment, confidence and first/last stated dates, as a hidden tool result right after the latest user message (no relevance model); outlet saves that hidden tool result with the reply, so every later turn replays it unchanged and nothing shows in the chat bubble; a fact already recalled earlier in the chat is not sent again until it changes; then extracts fact changes in the background with the memory-manager model and de-duplicates by vector similarity. Embeddings come from Open WebUI's own configured embedding model. ADMIN: after changing the embedding model, restart Open WebUI; the filter checks the model once per start and then re-embeds every fact (reindex on change). PII: none, built-in regexes, or a local PII-Tracer server (valve pii_engine).
 required_open_webui_version: >= 0.13.3
@@ -50,6 +50,18 @@ EXTRACTION_TIMEOUT_SECONDS = 300
 # The inlet waits this long for the previous turn's extraction to finish, then recalls without
 # that turn's new facts instead of holding the user's message back.
 INLET_WAIT_FOR_EXTRACTION_SECONDS = 30
+# A failure is shown to the user as an error notification; the reason is cut to this many characters.
+ERROR_NOTICE_MAX_CHARS = 240
+# Storing one update (embedding its facts, then the database write) is given this long. An attempt
+# that runs out of time has written nothing and is tried again with the next, longer limit; after
+# the last one the update fails.
+APPLY_TIMEOUTS_SECONDS = (60, 180, 360)
+RECALL_FAILED_NOTICE = "Memory: your memories were NOT loaded for this message"
+SAVE_FAILED_NOTICE = "Memory: nothing was saved from this message"
+
+
+class MemoryUpdateError(Exception):
+    """A memory update stored nothing because a step failed. The text is the reason shown to the user."""
 
 # A fact is a dict: {type, subject, value, sentiment, confidence, first_mentioned, last_updated},
 # one row per fact in table user_facts, plus an `embedding` vector of "subject: value". The types that may be
@@ -490,6 +502,32 @@ class Filter:
         # Print to stdout for Docker logs visibility
         print(f"[User Memory] [{level.upper()}] {message}", flush=True)
         getattr(logger, level, logger.info)(f"[User Memory] {message}")
+
+    async def _notify_error(
+        self,
+        emitter: Optional[Callable[[Any], Awaitable[None]]],
+        user: Optional[Dict[str, Any]],
+        notice: str,
+        reason: str,
+    ):
+        """Show a failure to the user as an error notification. Not tied to show_status: a failure is never silent.
+        The reason can name hosts, ports and model ids, so only an admin sees it; it is in the server log for everyone else."""
+        if not emitter:
+            return
+        if (user or {}).get("role") == "admin":
+            text = f"{notice}: {reason}"
+        else:
+            text = f"{notice}. Ask your administrator to check the Open WebUI log."
+        if len(text) > ERROR_NOTICE_MAX_CHARS:
+            text = text[: ERROR_NOTICE_MAX_CHARS - 1] + "…"
+        try:
+            await emitter({"type": "notification", "data": {"type": "error", "content": text}})
+        except Exception as e:
+            self._log(f"Could not show the error notification: {type(e).__name__}: {e}", "error")
+
+    def _model_failure(self, what: str) -> MemoryUpdateError:
+        """The error for a failed extraction model step; names the model so the user knows which preset to check."""
+        return MemoryUpdateError(f"the extraction model '{self.valves.extraction_model_id}' {what}")
 
     def _user_valves(self, __user__: Dict[str, Any]) -> "Filter.UserValves":
         """The calling user's own valves; Open WebUI puts them in __user__["valves"]."""
@@ -940,6 +978,23 @@ class Filter:
         )
         return counts
 
+    async def _apply_changes_with_longer_limits(
+        self, user_id: str, changes: List[Dict[str, Any]], request: Any, user: Any
+    ) -> Dict[str, int]:
+        """
+        _apply_changes under each limit of APPLY_TIMEOUTS_SECONDS in turn. The write is one
+        transaction, so an attempt that runs out of time (while embedding or while writing)
+        leaves nothing behind and the next attempt starts clean. Raises MemoryUpdateError when the last limit runs out too.
+        """
+        for limit in APPLY_TIMEOUTS_SECONDS:
+            try:
+                return await asyncio.wait_for(
+                    self._apply_changes(user_id, changes, request, user), timeout=limit
+                )
+            except asyncio.TimeoutError:
+                self._log(f"Writing the facts took longer than {limit} s - nothing written", "warning")
+        raise MemoryUpdateError(f"writing the facts took longer than {APPLY_TIMEOUTS_SECONDS[-1]} s")
+
     def _user_lock(self, user_id: str) -> asyncio.Lock:
         lock = self._user_locks.get(user_id)
         if lock is None:
@@ -965,9 +1020,10 @@ class Filter:
         prompt: str,
         user: Optional[Dict[str, Any]] = None,
         request: Optional[Any] = None,
-    ) -> Optional[str]:
+    ) -> str:
         """
         Call LLM to extract structured information using OpenWebUI's internal library.
+        Returns the model's text; any failure raises MemoryUpdateError with the reason.
 
         The extraction_model_id can be:
         1. A base model: "llama3.2:latest", "gpt-4o-mini", etc.
@@ -1032,14 +1088,14 @@ class Filter:
                         f"No choices in extraction model response (keys: {list(response.keys())})",
                         "error",
                     )
-                    return None
+                    raise self._model_failure("returned no choices")
 
                 message = choices[0].get("message", {})
                 response_text = message.get("content", "")
 
                 if not response_text:
                     self._log("Extraction model returned empty content", "warning")
-                    return None
+                    raise self._model_failure("returned an empty answer")
 
                 self._log(
                     f"Extraction model response length: {len(response_text)} chars",
@@ -1048,14 +1104,16 @@ class Filter:
                 return self._clean_model_response(response_text)
             else:
                 self._log(f"Unexpected response type from extraction model: {type(response)}", "error")
-                return None
+                raise self._model_failure(f"returned an unexpected response ({type(response).__name__})")
 
+        except MemoryUpdateError:
+            raise
         except Exception as e:
             self._log(f"Extraction model call failed: {type(e).__name__}: {e}", "error")
             import traceback
 
             self._log(f"Extraction traceback: {traceback.format_exc()}", "debug")
-            return None
+            raise self._model_failure(f"failed: {type(e).__name__}: {e}") from e
 
     # ------------------------------------------------------------------
     # PII engine: the built-in regexes or the PII-Tracer model (valve pii_engine)
@@ -1163,6 +1221,7 @@ class Filter:
         Ask the extraction model which facts change because of `new_message`
         and apply those changes row by row (see _apply_changes).
         Runs in the background after the reply (see outlet).
+        Raises MemoryUpdateError when a step fails; "nothing to store" is not a failure.
         """
         try:
             self._log(f"Starting memory update for user {user_id[:8]}...", "info")
@@ -1225,34 +1284,10 @@ NEW MESSAGE:
                     f"Extraction model gave no answer in {EXTRACTION_TIMEOUT_SECONDS} s - memory update skipped",
                     "warning",
                 )
-                return
+                raise self._model_failure(f"gave no answer in {EXTRACTION_TIMEOUT_SECONDS} s")
             # The reply holds the user's facts and has not been PII-checked yet: length only.
-            self._log(f"Merge model returned {len(merged_json) if merged_json else 0} chars", "info")
-
-            merged_data = None
-            if merged_json:
-                cleaned_json = merged_json.strip()
-                if cleaned_json.startswith("```"):
-                    lines = cleaned_json.split("\n")
-                    cleaned_json = "\n".join(lines[1:-1] if len(lines) > 2 else lines)
-                if cleaned_json.startswith("json"):
-                    cleaned_json = cleaned_json[4:].strip()
-                try:
-                    merged_data = json.loads(cleaned_json)
-                except json.JSONDecodeError as e:
-                    self._log(f"Failed to parse merge JSON: {e}", "error")
-            else:
-                self._log("Merge model returned empty", "warning")
-
-            if not isinstance(merged_data, dict):
-                # Nothing usable came back: keep the stored facts, write nothing.
-                self._log("No merge result - skipping store", "info")
-                return
-
-            changes = merged_data.get("facts", []) or []
-            if not isinstance(changes, list):
-                self._log("Merge result 'facts' is not a list - skipping store", "warning")
-                return
+            self._log(f"Merge model returned {len(merged_json)} chars", "info")
+            changes = self._parse_extraction_answer(merged_json)
             self._log(f"Merge model returned {len(changes)} change(s)", "info")
             changes = self._usable_changes(changes)
 
@@ -1273,9 +1308,7 @@ NEW MESSAGE:
                 self._log("No changes - skipping store", "info")
                 return
 
-            counts = await asyncio.wait_for(
-                self._apply_changes(user_id, changes, request, user), timeout=60.0
-            )
+            counts = await self._apply_changes_with_longer_limits(user_id, changes, request, user)
             if not (counts["updated"] or counts["added"] or counts["removed"]):
                 self._log(f"No changes to facts ({len(existing_facts)} candidates unchanged)", "info")
                 return
@@ -1286,9 +1319,12 @@ NEW MESSAGE:
                 "info",
             )
 
-        except asyncio.TimeoutError:
-            # The 60 s limit on applying the changes, or a timeout raised by the embedding or reranker call.
-            self._log("Memory update timed out - nothing more was written for this turn", "warning")
+        except MemoryUpdateError:
+            raise
+        except asyncio.TimeoutError as e:
+            # A timeout raised by the embedding, reranker or PII call before anything was written.
+            self._log("Memory update timed out before the facts were written", "warning")
+            raise MemoryUpdateError("an embedding, reranker or PII call timed out") from e
         except Exception as e:
             self._log(
                 f"Failed to update memory state: {type(e).__name__}: {e}", "error"
@@ -1296,6 +1332,7 @@ NEW MESSAGE:
             import traceback
 
             self._log(f"State update traceback: {traceback.format_exc()}", "error")
+            raise MemoryUpdateError(f"{type(e).__name__}: {e}") from e
 
     def _fact_types(self) -> Dict[str, str]:
         """type -> heading, in the order of the fact_types valve (entries `type` or
@@ -1308,6 +1345,29 @@ NEW MESSAGE:
                 types[name] = heading.strip() or _type_title(name)
         return types
 
+    def _parse_extraction_answer(self, text: str) -> List[Any]:
+        """The change items in the extraction model's answer: {"facts": [...]}, with or without a code fence.
+        An answer of any other shape stores nothing and raises MemoryUpdateError."""
+        cleaned = text.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.split("\n")
+            cleaned = "\n".join(lines[1:-1] if len(lines) > 2 else lines)
+        if cleaned.startswith("json"):
+            cleaned = cleaned[4:].strip()
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError as e:
+            self._log(f"Failed to parse merge JSON: {e}", "error")
+            raise self._model_failure("returned an answer that is not valid JSON") from e
+        if not isinstance(data, dict):
+            self._log("Merge result is not a JSON object - skipping store", "warning")
+            raise self._model_failure("returned an answer that is not a JSON object")
+        changes = data.get("facts", []) or []
+        if not isinstance(changes, list):
+            self._log("Merge result 'facts' is not a list - skipping store", "warning")
+            raise self._model_failure("returned an answer with no list of facts")
+        return changes
+
     def _usable_changes(self, changes: List[Any]) -> List[Dict[str, Any]]:
         """The change items the rest of the update can use. Each item is checked on its own,
         in code, so one bad item from the model cannot abort the whole turn's update:
@@ -1317,7 +1377,8 @@ NEW MESSAGE:
           is not empty), a confidence of at least the confidence_floor valve, and a text or
           finite numeric value (a number is stored as text).
         The rest are skipped. This is the only place the shape of an item is checked;
-        _apply_changes relies on it."""
+        _apply_changes relies on it. When every item is malformed the model is not following
+        the contract at all, and that raises MemoryUpdateError instead of passing as "no changes"."""
         allowed = self._fact_types()
         floor = self.valves.confidence_floor
         usable: List[Dict[str, Any]] = []
@@ -1347,6 +1408,8 @@ NEW MESSAGE:
                 + ", ".join(f"{n} {why}" for why, n in skipped.items() if n),
                 "warning",
             )
+        if changes and skipped["malformed"] == len(changes):
+            raise self._model_failure(f"returned {len(changes)} fact(s), all malformed (no type, subject or value)")
         return usable
 
     def _query_text(self, messages: List[Dict[str, Any]]) -> str:
@@ -1514,6 +1577,15 @@ NEW MESSAGE:
                     {"type": "status", "data": {"description": text, "done": done}}
                 )
 
+        async def recall_failed(log_text: str, status_text: str, reason: str):
+            """Log a failed recall and tell the user; the chat goes on without the stored facts."""
+            self._log(log_text, "error")
+            await self._notify_error(__event_emitter__, __user__, RECALL_FAILED_NOTICE, reason)
+            try:
+                await status(status_text, True)
+            except Exception as e:
+                self._log(f"Could not show the status line: {type(e).__name__}: {e}", "error")
+
         try:
             await status("🔍 Loading your memories...", False)
             messages = body.get("messages", [])
@@ -1602,17 +1674,26 @@ NEW MESSAGE:
 
             self._log("=== INLET COMPLETE ===", "info")
         except ConnectionError as e:
-            self._log(f"Memory store error: {e}", "error")
-            await status("⚠️ Cannot open the memory database. Check postgres_url and the server log.", True)
+            await recall_failed(
+                f"Memory store error: {e}",
+                "⚠️ Cannot open the memory database. Check postgres_url and the server log.",
+                str(e),
+            )
         except ImportError as e:
-            self._log(f"Missing dependencies: {e}", "error")
-            await status("⚠️ Missing dependencies. Install: psycopg[binary]", True)
+            await recall_failed(
+                f"Missing dependencies: {e}",
+                "⚠️ Missing dependencies. Install: psycopg[binary]",
+                f"missing dependency, install psycopg[binary] ({e})",
+            )
         except Exception as e:
-            self._log(f"Inlet processing error: {type(e).__name__}: {e}", "error")
             import traceback
 
             self._log(f"Inlet traceback: {traceback.format_exc()}", "error")
-            await status(f"⚠️ Memory system error: {str(e)[:60]}", True)
+            await recall_failed(
+                f"Inlet processing error: {type(e).__name__}: {e}",
+                f"⚠️ Memory system error: {str(e)[:60]}",
+                f"{type(e).__name__}: {e}",
+            )
 
         return body
 
@@ -1656,14 +1737,17 @@ NEW MESSAGE:
 
         async def run():
             async with self._user_lock(user_id):
-                await self._update_user_memory_state(
-                    user_id,
-                    conversation_id,
-                    earlier_messages,
-                    new_message,
-                    user=user_obj,
-                    request=__request__,
-                )
+                try:
+                    await self._update_user_memory_state(
+                        user_id,
+                        conversation_id,
+                        earlier_messages,
+                        new_message,
+                        user=user_obj,
+                        request=__request__,
+                    )
+                except MemoryUpdateError as e:
+                    await self._notify_error(__event_emitter__, __user__, SAVE_FAILED_NOTICE, str(e))
 
         task = asyncio.create_task(run())
         self._bg_tasks.add(task)
