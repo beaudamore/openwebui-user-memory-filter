@@ -53,11 +53,18 @@ CRITICAL RULES:
 8. A PASSING STATE NEVER OVERWRITES AN ONGOING STATUS: if the NEW MESSAGE reports a one-day state (slept well, feels better today) and an existing status fact with a related subject describes an ongoing situation, return nothing for that subject. Do not replace the ongoing description with the one-day report
 
 MERGE RULES:
-- "I sold my X" / "I no longer have X" -> return that fact with "remove": true
+- "I sold my X" / "I no longer have X" / "I never owned X" / "I did not buy X" / "I gave up on X" -> return that fact with "remove": true
 - "I moved to Y" -> return the location fact with the new value (same type and subject)
 - "I used to like X but now hate it" -> return the fact with updated sentiment
 - Same subject with new value -> return the fact with the new value
 - New distinct item -> return it as a new fact
+
+DEPENDENT FACTS:
+A fact changes because of the NEW MESSAGE when the message makes it untrue, even if the message never mentions it. Check EVERY existing fact against the NEW MESSAGE, not only the one it talks about.
+- When the user no longer has X, never had X, or dropped the plan to get X, every existing fact that is only true if they have X goes with it: plans for it, modifications or accessories for it, goals about using it. Return each one with "remove": true
+  - Existing goal "wants to fit a new outboard motor to his boat"; NEW MESSAGE "I never bought that boat" -> return that goal with "remove": true
+- A fact about X that is still true without X stays: an opinion of it, having looked at or tried it, the reason for not getting it
+- Writing the correction into one fact is not enough while another existing fact still says the opposite
 
 META-MEMORY COMMANDS (user editing their memory):
 - "Forget X" / "Delete X" / "Remove X from memory" -> return EVERY existing fact that matches X with "remove": true

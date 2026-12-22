@@ -7,6 +7,7 @@ The filter shows an error notification whenever it fails, whatever the `show_sta
 | Notification starts with | Meaning |
 |---|---|
 | `Memory: nothing was saved from this message: ...` | The background update after the reply failed. No fact was written for that message. |
+| `Memory: saved, but the facts that depend on the change were NOT checked: ...` | The update was stored; the dependent-facts check after it failed (valve `dependent_facts_check`). No dependent fact was removed. |
 | `Memory: your memories were NOT loaded for this message: ...` | Recall failed before the reply. The model answered without your stored facts. |
 
 For an admin, the text after the colon is the reason. Other users are told to ask their administrator, because the reason can
@@ -18,6 +19,12 @@ A turn with nothing worth storing is not a failure and shows nothing.
 The `memory-manager` workspace model points at a base model that no connection is serving (for example after the chat
 model was swapped). Open **Workspace > Models > memory-manager** and set its base model to one that is running.
 Messages sent while this error showed were not stored and are not re-read later.
+
+**Server log: `Conflicting thinking settings: enable_thinking=false with reasoning_effort=low`**
+
+The `memory-manager` model has the plain **Reasoning Effort** parameter set while thinking is off; the Qwen4 template refuses
+that and every update fails. Remove Reasoning Effort from the model and choose the level with the model's Thinking control
+(its default option is what the filter sends).
 
 **`... writing the facts took longer than 360 s`**
 

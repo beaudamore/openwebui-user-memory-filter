@@ -1,6 +1,6 @@
 # How it works
 
-Current as of filter v8.6.
+Current as of filter v8.8.
 
 **Inlet** (before the chat model sees the request; no model call):
 1. First use only: open the store, create the extension/tables, and check the stored embedding model and
@@ -78,6 +78,8 @@ tokens).
 - **A fact is sent once per chat** because every saved recall is replayed on every later turn; sending the full block each turn would add one copy per turn to the history.
 - **Extraction is a task, not the chat.** Any server-side call made with the chat's `request` inherits the chat's metadata (`chat_id`, user, session). A prompt-cache proxy keyed on the chat id (the SSD shim via `X-OpenWebUI-Chat-Id: {{CHAT_ID}}`) therefore mistakes the extraction prompt for a turn of the chat. `metadata.task` survives the merge because the chat's metadata has no `task` key; the connection header `X-OpenWebUI-Task: {{TASK}}` renders it, and the shim gives the call a task slot. The same mechanism Open WebUI uses for title/tags/queries and for its own Context Compaction (`task: context_compaction`).
 - **The extraction model is its own workspace model** (`extraction_model_id`), so it can run on a smaller model or another server than the chat. The call happens after every reply; where it shares a server with the chat, `extraction_task_name` keeps it out of the chat's slot.
+- **Thinking for the extraction model is set with its model control.** Open WebUI expands a model's controls only for a chat request, so the filter adds the default option of each control of the extraction model to its own call (with Open WebUI's `apply_model_controls`). Set the Thinking control's default on `memory-manager`; leave its **Reasoning Effort** parameter unset, because on Qwen4 that field alone fails with "Conflicting thinking settings". A custom parameter with the same name as one the control sets (`chat_template_kwargs`, `reasoning_budget_tokens`) is replaced by the control's value in this call, not merged with it as in a chat.
+- **Dependent-facts check (valve `dependent_facts_check`, on by default).** The extraction call handles the fact the user talks about and tends to leave a neighbouring fact that the message quietly makes untrue ("I never owned the truck" next to a goal of fitting a towing package to it). An update that really wrote, changed or deleted a row is followed by a second call: for each such row the 8 stored facts nearest to *that fact* (not to the message) are fetched, without `always_inject_types` facts, and a model is asked one question, which of these numbered facts can no longer be true. It answers `{"untrue": [numbers]}` and those rows are deleted. The system prompt is `DEPENDENTS_SYSTEM_PROMPT` in the filter; the model is `dependent_facts_model_id`, by default the extraction model with its parameters and controls, its own system prompt left out of this call. The per-user lock is held until the check ends. If the check fails, the update itself stays stored and the notification says the dependent facts were not checked.
 - **One row per fact** because updates and removals then touch one row, dedup can be done by embedding similarity (`dedupe_threshold`, "job" vs "occupation" measured 0.951), and a wrong fact cannot be copied forward.
 
 

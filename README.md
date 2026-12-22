@@ -46,7 +46,9 @@ openwebui-user-memory-filter/
 │   └── user-memory-pgvector.yml   # The database stack: PostgreSQL 16 + pgvector, and optional pgAdmin
 ├── tests/
 │   ├── test_pii_engine.py       # Offline test of the PII engines and one background update
-│   └── test_failure_notices.py  # Offline test: every failure reaches the chat as an error notification
+│   ├── test_failure_notices.py  # Offline test: every failure reaches the chat as an error notification
+│   ├── test_model_controls.py   # Offline test: the extraction model's controls (Thinking) reach its request
+│   └── test_dependent_facts.py  # Offline test: the dependent-facts check (valve dependent_facts_check)
 └── docs/                        # One file per subject, see Documentation below
 ```
 

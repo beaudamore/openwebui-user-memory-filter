@@ -54,7 +54,7 @@ async def main():
     async def call_model(self, prompt, user=None, request=None):
         seen["prompt"] = prompt
         return json.dumps({"facts": [{"type": "preference", "subject": "coffee", "value": "likes espresso"}, {"type": "status", "subject": "password", "value": "hunter2"}]})
-    async def apply(self, uid, changes, request, user): seen["changes"] = changes; return {"updated": 0, "added": len(changes), "removed": 0, "merged": 0, "skipped": 0}
+    async def apply(self, uid, changes, request, user): seen["changes"] = changes; return {"updated": 0, "added": len(changes), "removed": 0, "merged": 0, "skipped": 0, "written": []}
     mod.Filter._init_store = init_store; mod.Filter._search_facts = search; mod.Filter._call_extraction_model = call_model; mod.Filter._apply_changes = apply
     await f._update_user_memory_state("user-1234", "chat", [{"role": "user", "content": "Beau"}], {"role": "user", "content": [{"type": "text", "text": "my card is 4111 1111 1111 1111 and I'm Beau"}]})
     assert "4111" not in seen["prompt"] and "I'm Beau" in seen["prompt"], seen["prompt"][-300:]

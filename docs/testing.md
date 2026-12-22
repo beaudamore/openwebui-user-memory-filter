@@ -42,6 +42,26 @@ docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_failure_notic
 # (the tracebacks printed before the last line are the failures the test provokes)
 ```
 
+## Model controls offline test
+`tests/test_model_controls.py` fakes the model table and the model call and checks that the default option of the extraction
+model's controls is in the request the filter sends (Thinking Low and Off, JSON text parsed), that a model without controls
+is sent unchanged, and that a default naming a removed option fails the update. Same way to run:
+
+```
+docker cp filter/user_memory_filter.py open-webui:/tmp/ && docker cp tests/test_model_controls.py open-webui:/tmp/
+docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_model_controls.py /tmp/user_memory_filter.py   # ends with OK: model controls
+```
+
+## Dependent-facts check offline test
+`tests/test_dependent_facts.py` fakes the database and both model calls and checks the second pass: on by
+default, asked only after a change, on the right model, with the changed fact described and the nearby facts numbered, the
+named facts removed, and every failure reported as "saved, but ... NOT checked" with the first pass left stored. Same way to run:
+
+```
+docker cp filter/user_memory_filter.py open-webui:/tmp/ && docker cp tests/test_dependent_facts.py open-webui:/tmp/
+docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_dependent_facts.py /tmp/user_memory_filter.py   # ends with OK: dependent facts
+```
+
 ## Watch it work
 
 ```bash

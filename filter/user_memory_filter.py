@@ -2,7 +2,7 @@
 title: User Memory
 author: beaudamore
 date: 2026-12-21
-version: 8.6
+version: 8.8
 license: MIT
 description: Per-user fact memory on PostgreSQL + pgvector. Inlet embeds the recent chat and gives the model the nearest facts, each with its sentiment, confidence and first/last stated dates, as a hidden tool result right after the latest user message (no relevance model); outlet saves that hidden tool result with the reply, so every later turn replays it unchanged and nothing shows in the chat bubble; a fact already recalled earlier in the chat is not sent again until it changes; then extracts fact changes in the background with the memory-manager model and de-duplicates by vector similarity. Embeddings come from Open WebUI's own configured embedding model. ADMIN: after changing the embedding model, restart Open WebUI; the filter checks the model once per start and then re-embeds every fact (reindex on change). PII: none, built-in regexes, or a local PII-Tracer server (valve pii_engine).
 required_open_webui_version: >= 0.13.3
@@ -30,9 +30,11 @@ import psycopg
 
 # Open WebUI imports
 from open_webui.models.config import Config
+from open_webui.models.models import Models
 from open_webui.models.users import Users
 from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.misc import convert_output_to_messages
+from open_webui.utils.payload import apply_model_controls, apply_model_params_to_body_openai
 
 
 logger = logging.getLogger("openwebui.filters.user_memory")
@@ -58,10 +60,36 @@ ERROR_NOTICE_MAX_CHARS = 240
 APPLY_TIMEOUTS_SECONDS = (60, 180, 360)
 RECALL_FAILED_NOTICE = "Memory: your memories were NOT loaded for this message"
 SAVE_FAILED_NOTICE = "Memory: nothing was saved from this message"
+DEPENDENTS_FAILED_NOTICE = "Memory: saved, but the facts that depend on the change were NOT checked"
+# The dependent-facts check looks at this many stored facts nearest to each fact that changed.
+DEPENDENTS_NEAREST_PER_CHANGE = 8
+# System prompt of the dependent-facts check (valve dependent_facts_check): one narrow question,
+# asked only after an update changed something.
+DEPENDENTS_SYSTEM_PROMPT = """You check a user's stored facts for consistency after a change.
+
+You receive the USER MESSAGE, WHAT CHANGED in the stored facts because of it, and a numbered list of OTHER STORED FACTS.
+For each numbered fact decide: can it still be true now?
+
+A fact is NO LONGER TRUE when it only makes sense if something the change denies were the case:
+- a plan, modification, accessory, purchase or goal for a thing the user turns out not to have, never had, or gave up on
+- a detail of a situation (a job, a home, a relationship, a project) that the change says has ended or never existed
+
+A fact STAYS when it can still be true: an opinion, something that happened in the past, the reason for a decision, or a fact that merely shares the topic.
+A fact that says the same thing as the change, in other words or under another name, STAYS.
+When you are not sure, the fact stays.
+
+Return ONLY this JSON, no markdown, no explanation:
+{"untrue": [numbers of the facts that are no longer true]}
+If every fact can still be true, return {"untrue": []}."""
 
 
 class MemoryUpdateError(Exception):
-    """A memory update stored nothing because a step failed. The text is the reason shown to the user."""
+    """A memory update failed at a step. The text is the reason shown to the user; `notice` is the
+    headline it is shown under (by default: nothing was saved)."""
+
+    def __init__(self, reason: str, notice: str = SAVE_FAILED_NOTICE):
+        super().__init__(reason)
+        self.notice = notice
 
 # A fact is a dict: {type, subject, value, sentiment, confidence, first_mentioned, last_updated},
 # one row per fact in table user_facts, plus an `embedding` vector of "subject: value". The types that may be
@@ -439,6 +467,14 @@ class Filter:
             default=["identity"],
             description="Fact types that are ALWAYS injected regardless of similarity. Identity facts (name, job, location) are usually always useful.",
         )
+        dependent_facts_check: bool = Field(
+            default=True,
+            description="After an update that changed, added or removed a fact, ask a model one narrow question: which of the stored facts nearest to the changed fact can no longer be true? Those are removed (example: 'I never owned the truck' also removes the goal of fitting a towing package to it). One extra model call on turns where a fact changed, none on other turns. Facts in always_inject_types are never removed this way.",
+        )
+        dependent_facts_model_id: str = Field(
+            default="",
+            description="Model for the dependent-facts check. Empty = extraction_model_id. The model's parameters and model controls apply; its own system prompt is not sent on this call, the check's prompt takes its place. The call carries the user's (PII-scrubbed) message and stored facts, so use a model on a server you trust with them.",
+        )
         confidence_floor: float = Field(
             default=0.0,
             ge=0.0,
@@ -525,9 +561,12 @@ class Filter:
         except Exception as e:
             self._log(f"Could not show the error notification: {type(e).__name__}: {e}", "error")
 
-    def _model_failure(self, what: str) -> MemoryUpdateError:
-        """The error for a failed extraction model step; names the model so the user knows which preset to check."""
-        return MemoryUpdateError(f"the extraction model '{self.valves.extraction_model_id}' {what}")
+    def _model_failure(self, what: str, model_id: Optional[str] = None) -> MemoryUpdateError:
+        """The error for a failed model step; names the model (the extraction model unless another id
+        is given) so the user knows which preset to check."""
+        if model_id is None:
+            return MemoryUpdateError(f"the extraction model '{self.valves.extraction_model_id}' {what}")
+        return MemoryUpdateError(f"the model '{model_id}' {what}")
 
     def _user_valves(self, __user__: Dict[str, Any]) -> "Filter.UserValves":
         """The calling user's own valves; Open WebUI puts them in __user__["valves"]."""
@@ -822,18 +861,19 @@ class Filter:
             await self._init_store(request, user)
             async with await self._connect() as conn:
                 async with conn.transaction():
-                    return await self._delete_facts(conn, __user__["id"], keys)
+                    return len(await self._delete_facts(conn, __user__["id"], keys))
 
     @staticmethod
-    async def _delete_facts(conn: psycopg.AsyncConnection, user_id: str, keys: List[tuple]) -> int:
-        """DELETE one row per (type, subject); returns how many rows went."""
-        removed = 0
+    async def _delete_facts(conn: psycopg.AsyncConnection, user_id: str, keys: List[tuple]) -> List[Dict[str, Any]]:
+        """DELETE one row per (type, subject); returns the rows that went, as {type, subject, value}."""
+        removed: List[Dict[str, Any]] = []
         for type_, subject in keys:
             cur = await conn.execute(
-                "DELETE FROM user_facts WHERE user_id = %s AND type = %s AND subject = %s",
+                "DELETE FROM user_facts WHERE user_id = %s AND type = %s AND subject = %s "
+                "RETURNING type, subject, value",
                 (user_id, type_, subject),
             )
-            removed += cur.rowcount
+            removed += [{"type": r[0], "subject": r[1], "value": r[2]} for r in await cur.fetchall()]
         return removed
 
     async def _search_facts(
@@ -893,7 +933,7 @@ class Filter:
 
     async def _apply_changes(
         self, user_id: str, changes: List[Dict[str, Any]], request: Any, user: Any
-    ) -> Dict[str, int]:
+    ) -> Dict[str, Any]:
         """
         Apply the extraction model's change list, one row per fact, in one transaction.
 
@@ -904,9 +944,11 @@ class Filter:
         - INSERT, or UPDATE value/sentiment/confidence/embedding when any differs.
           An unchanged fact is not touched, so last_updated only moves when the fact did.
         - Facts the model did not mention are left alone.
-        Returns counts: updated, added, removed, merged.
+        Returns the counts updated, added, removed, merged, and under "written" the rows that
+        really changed: {type, subject, value, action} with action added | updated | removed, the
+        subject as stored (after a merge) and, for a removal, the value that was deleted.
         """
-        counts = {"updated": 0, "added": 0, "removed": 0, "merged": 0}
+        counts: Dict[str, Any] = {"updated": 0, "added": 0, "removed": 0, "merged": 0, "written": []}
         upserts: List[tuple] = []
         removals: List[tuple] = []
         # Every item was checked by _usable_changes: text type and subject, and a text value
@@ -931,7 +973,9 @@ class Filter:
 
         async with await self._connect() as conn:
             async with conn.transaction():
-                counts["removed"] = await self._delete_facts(conn, user_id, removals)
+                gone = await self._delete_facts(conn, user_id, removals)
+                counts["removed"] = len(gone)
+                counts["written"] += [{**row, "action": "removed"} for row in gone]
                 for (type_, subject, value, sentiment, confidence), vec in zip(upserts, vectors):
                     vlit = self._vec(vec)
                     if self.valves.dedupe_threshold < 1:
@@ -970,7 +1014,9 @@ class Filter:
                     row = await cur.fetchone()
                     if row is None:
                         continue  # identical to the stored fact: not written
-                    counts["added" if row[0] else "updated"] += 1
+                    action = "added" if row[0] else "updated"
+                    counts[action] += 1
+                    counts["written"].append({"type": type_, "subject": subject, "value": value, "action": action})
         self._log(
             f"Applied changes for user {user_id[:8]}...: {counts['updated']} updated, "
             f"{counts['added']} added, {counts['removed']} removed, {counts['merged']} merged",
@@ -980,7 +1026,7 @@ class Filter:
 
     async def _apply_changes_with_longer_limits(
         self, user_id: str, changes: List[Dict[str, Any]], request: Any, user: Any
-    ) -> Dict[str, int]:
+    ) -> Dict[str, Any]:
         """
         _apply_changes under each limit of APPLY_TIMEOUTS_SECONDS in turn. The write is one
         transaction, so an attempt that runs out of time (while embedding or while writing)
@@ -994,6 +1040,104 @@ class Filter:
             except asyncio.TimeoutError:
                 self._log(f"Writing the facts took longer than {limit} s - nothing written", "warning")
         raise MemoryUpdateError(f"writing the facts took longer than {APPLY_TIMEOUTS_SECONDS[-1]} s")
+
+    async def _dependent_fact_candidates(
+        self, user_id: str, written: List[Dict[str, Any]], request: Any, user: Any
+    ) -> List[Dict[str, Any]]:
+        """The stored facts nearest to each written fact (DEPENDENTS_NEAREST_PER_CHANGE each),
+        without the written facts themselves and without always_inject_types facts."""
+        changed = {_fact_key(w) for w in written}
+        found: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+        for row in written:
+            near = await self._search_facts(
+                user_id, self._fact_text(row), request, user, threshold=0.0, limit=DEPENDENTS_NEAREST_PER_CHANGE
+            )
+            for fact in near:
+                # _search_facts puts the always_inject_types facts first; only searched facts have a similarity.
+                if "similarity" in fact and _fact_key(fact) not in changed:
+                    found.setdefault(_fact_key(fact), fact)
+        return list(found.values())
+
+    @staticmethod
+    def _describe_written(row: Dict[str, Any], old: Optional[Dict[str, Any]]) -> str:
+        """One line of WHAT CHANGED for the dependent-facts check. `old` is the fact as it was, when known."""
+        name = f"{row.get('type')} / {row.get('subject')}"
+        value = str(row.get("value") or "").strip()
+        if row["action"] == "removed":
+            return f'- REMOVED {name}: "{value}"'
+        if row["action"] == "added":
+            return f'- NEW {name}: "{value}"'
+        old_value = str((old or {}).get("value") or "").strip()
+        if old_value and old_value != value:
+            return f'- CHANGED {name}: was "{old_value}", is now "{value}"'
+        return f'- CHANGED {name}: is now "{value}"'
+
+    def _dependents_prompt(
+        self, message_text: str, written: List[Dict[str, Any]], before: Dict[tuple, Dict[str, Any]],
+        candidates: List[Dict[str, Any]],
+    ) -> str:
+        """The question of the dependent-facts check: the message, what changed, the numbered nearby facts."""
+        changed = "\n".join(self._describe_written(w, before.get(_fact_key(w))) for w in written)
+        others = "\n".join(
+            f"{n}. {f.get('type')} / {f.get('subject')}: {f.get('value')}" for n, f in enumerate(candidates, 1)
+        )
+        return f"USER MESSAGE:\n{message_text}\n\nWHAT CHANGED:\n{changed}\n\nOTHER STORED FACTS:\n{others}"
+
+    def _untrue_facts(self, answer: str, candidates: List[Dict[str, Any]], model_id: str) -> List[Dict[str, Any]]:
+        """The candidates the model's answer {"untrue": [numbers]} names; an answer of any other
+        shape, or a number that is not in the list, raises MemoryUpdateError."""
+        numbers = self._parse_json_object(answer, model_id).get("untrue")
+        if not isinstance(numbers, list) or not all(
+            isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(candidates) for n in numbers
+        ):
+            raise self._model_failure("returned no usable list of fact numbers", model_id)
+        return [candidates[n - 1] for n in sorted(set(numbers))]
+
+    async def _remove_dependent_facts(
+        self, user_id: str, message_text: str, written: List[Dict[str, Any]],
+        before: Dict[tuple, Dict[str, Any]], request: Any, user: Any,
+    ) -> int:
+        """
+        The dependent-facts check (valve dependent_facts_check), run after `written` (the rows an
+        update really changed, see _apply_changes) were stored: ask one model which of the stored
+        facts nearest to them can no longer be true, and remove those. `before` holds facts as
+        they were before the update, by _fact_key. Returns the number removed. Any failure raises
+        MemoryUpdateError under DEPENDENTS_FAILED_NOTICE: the update itself is already stored.
+        """
+        model_id = self.valves.dependent_facts_model_id.strip() or self.valves.extraction_model_id
+        try:
+            candidates = await self._dependent_fact_candidates(user_id, written, request, user)
+            if not candidates:
+                return 0
+            self._log(f"Dependent-facts check: {len(written)} change(s), {len(candidates)} nearby fact(s)", "info")
+            answer = await self._within_model_time(
+                self._call_model(
+                    model_id,
+                    [
+                        {"role": "system", "content": DEPENDENTS_SYSTEM_PROMPT},
+                        {"role": "user", "content": self._dependents_prompt(message_text, written, before, candidates)},
+                    ],
+                    user, request, own_system_prompt=True,
+                ),
+                model_id,
+            )
+            untrue = self._untrue_facts(answer, candidates, model_id)
+            if not untrue:
+                self._log("Dependent-facts check: every nearby fact can still be true", "info")
+                return 0
+            for fact in untrue:
+                self._log(f"Dependent-facts check: removing {fact.get('type')}/{fact.get('subject')}", "info")
+            counts = await self._apply_changes_with_longer_limits(
+                user_id,
+                [{"type": f.get("type"), "subject": f.get("subject"), "remove": True} for f in untrue],
+                request, user,
+            )
+            return counts["removed"]
+        except MemoryUpdateError as e:
+            raise MemoryUpdateError(str(e), notice=DEPENDENTS_FAILED_NOTICE) from e
+        except Exception as e:
+            self._log(f"Dependent-facts check failed: {type(e).__name__}: {e}", "error")
+            raise MemoryUpdateError(f"{type(e).__name__}: {e}", notice=DEPENDENTS_FAILED_NOTICE) from e
 
     def _user_lock(self, user_id: str) -> asyncio.Lock:
         lock = self._user_locks.get(user_id)
@@ -1015,6 +1159,22 @@ class Filter:
 
         return cleaned.strip()
 
+    async def _apply_model_controls(self, payload: Dict[str, Any]) -> None:
+        """
+        Add to `payload` the parameters of the default option of each model control (for example
+        Thinking) that the payload's model has in Workspace > Models. Open WebUI expands a model's
+        controls only for a chat request; a direct call like the extraction call gets the model's
+        plain parameters and nothing from its controls. A model without controls is left as it is.
+        """
+        model = await Models.get_model_by_id(payload["model"])
+        params = model.params.model_dump() if model and model.params else {}
+        controls = params.get("model_controls") or {}
+        if not controls:
+            return
+        before = set(payload)
+        apply_model_params_to_body_openai(apply_model_controls({}, controls, {}), payload)
+        self._log(f"Model controls of {payload['model']} added: {sorted(set(payload) - before)}", "info")
+
     async def _call_extraction_model(
         self,
         prompt: str,
@@ -1022,19 +1182,45 @@ class Filter:
         request: Optional[Any] = None,
     ) -> str:
         """
-        Call LLM to extract structured information using OpenWebUI's internal library.
+        Ask the extraction model (valve extraction_model_id: a base model, or a workspace model
+        whose system prompt is the memory-manager prompt) for the fact changes.
         Returns the model's text; any failure raises MemoryUpdateError with the reason.
-
-        The extraction_model_id can be:
-        1. A base model: "llama3.2:latest", "gpt-4o-mini", etc.
-        2. A custom model with system prompt: Create in Admin Panel → Models with a system
-           prompt optimized for memory extraction (see EXTRACTION_SYSTEM_PROMPT below)
-
-        This allows flexible control over extraction quality without code changes.
         """
+        return await self._call_model(None, [{"role": "user", "content": prompt}], user, request)
+
+    async def _within_model_time(self, call: Awaitable[str], model_id: Optional[str] = None) -> str:
+        """The result of a model call, or MemoryUpdateError when it takes longer than
+        EXTRACTION_TIMEOUT_SECONDS. model_id None = the extraction model."""
         try:
-            self._log(f"=== CALLING EXTRACTION MODEL ===", "info")
-            self._log(f"Model ID: {self.valves.extraction_model_id}", "info")
+            return await asyncio.wait_for(call, timeout=EXTRACTION_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as e:
+            self._log(f"The model gave no answer in {EXTRACTION_TIMEOUT_SECONDS} s", "warning")
+            raise self._model_failure(f"gave no answer in {EXTRACTION_TIMEOUT_SECONDS} s", model_id) from e
+
+    async def _call_model(
+        self,
+        model_id: Optional[str],
+        messages: List[Dict[str, str]],
+        user: Optional[Dict[str, Any]] = None,
+        request: Optional[Any] = None,
+        own_system_prompt: bool = False,
+    ) -> str:
+        """
+        One non-streamed side call through Open WebUI's internal library, marked with the
+        extraction_task_name so a prompt-cache shim keeps it out of the chat's slot.
+        model_id None = the extraction model. own_system_prompt: `messages` carries the system
+        prompt, so the model's own (workspace) system prompt is not added; its parameters still
+        apply. Returns the model's text; any failure raises MemoryUpdateError naming the model
+        and the reason.
+        """
+        called = model_id or self.valves.extraction_model_id
+
+        def failure(what: str) -> MemoryUpdateError:
+            return self._model_failure(what, model_id)
+
+        try:
+            self._log("=== CALLING MODEL ===", "info")
+            self._log(f"Model ID: {called}", "info")
             self._log(f"User provided: {user is not None}", "info")
             self._log(f"Request provided: {request is not None}", "info")
 
@@ -1051,8 +1237,8 @@ class Filter:
 
             # Build payload for generate_chat_completion
             payload = {
-                "model": self.valves.extraction_model_id,
-                "messages": [{"role": "user", "content": prompt}],
+                "model": called,
+                "messages": messages,
                 "stream": False,
             }
             # Open WebUI merges the chat's request.state.metadata over this dict
@@ -1062,10 +1248,10 @@ class Filter:
             if task_name:
                 payload["metadata"] = {"task": task_name}
 
-            self._log(
-                f"Extraction payload: model={payload['model']}, prompt_len={len(prompt)}",
-                "info",
-            )
+            await self._apply_model_controls(payload)
+
+            prompt_len = sum(len(m["content"]) for m in messages)
+            self._log(f"Model call payload: model={payload['model']}, prompt_len={prompt_len}", "info")
 
             # Call OpenWebUI's internal API (bypasses filters to avoid recursion)
             self._log("Calling generate_chat_completion...", "info")
@@ -1074,6 +1260,7 @@ class Filter:
                 form_data=payload,
                 user=user,
                 bypass_filter=True,
+                bypass_system_prompt=own_system_prompt,
             )
             self._log(
                 f"generate_chat_completion returned type: {type(response)}", "info"
@@ -1085,35 +1272,35 @@ class Filter:
                 choices = response.get("choices", [])
                 if not choices:
                     self._log(
-                        f"No choices in extraction model response (keys: {list(response.keys())})",
+                        f"No choices in the model response (keys: {list(response.keys())})",
                         "error",
                     )
-                    raise self._model_failure("returned no choices")
+                    raise failure("returned no choices")
 
                 message = choices[0].get("message", {})
                 response_text = message.get("content", "")
 
                 if not response_text:
-                    self._log("Extraction model returned empty content", "warning")
-                    raise self._model_failure("returned an empty answer")
+                    self._log("The model returned empty content", "warning")
+                    raise failure("returned an empty answer")
 
                 self._log(
-                    f"Extraction model response length: {len(response_text)} chars",
+                    f"Model response length: {len(response_text)} chars",
                     "debug",
                 )
                 return self._clean_model_response(response_text)
             else:
-                self._log(f"Unexpected response type from extraction model: {type(response)}", "error")
-                raise self._model_failure(f"returned an unexpected response ({type(response).__name__})")
+                self._log(f"Unexpected response type from the model: {type(response)}", "error")
+                raise failure(f"returned an unexpected response ({type(response).__name__})")
 
         except MemoryUpdateError:
             raise
         except Exception as e:
-            self._log(f"Extraction model call failed: {type(e).__name__}: {e}", "error")
+            self._log(f"Model call failed: {type(e).__name__}: {e}", "error")
             import traceback
 
-            self._log(f"Extraction traceback: {traceback.format_exc()}", "debug")
-            raise self._model_failure(f"failed: {type(e).__name__}: {e}") from e
+            self._log(f"Model call traceback: {traceback.format_exc()}", "debug")
+            raise failure(f"failed: {type(e).__name__}: {e}") from e
 
     # ------------------------------------------------------------------
     # PII engine: the built-in regexes or the PII-Tracer model (valve pii_engine)
@@ -1274,17 +1461,9 @@ EARLIER MESSAGES (context only, already processed):
 NEW MESSAGE:
 {json.dumps(new_scrubbed, indent=2)}"""
 
-            try:
-                merged_json = await asyncio.wait_for(
-                    self._call_extraction_model(merge_prompt, user=user, request=request),
-                    timeout=EXTRACTION_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                self._log(
-                    f"Extraction model gave no answer in {EXTRACTION_TIMEOUT_SECONDS} s - memory update skipped",
-                    "warning",
-                )
-                raise self._model_failure(f"gave no answer in {EXTRACTION_TIMEOUT_SECONDS} s")
+            merged_json = await self._within_model_time(
+                self._call_extraction_model(merge_prompt, user=user, request=request)
+            )
             # The reply holds the user's facts and has not been PII-checked yet: length only.
             self._log(f"Merge model returned {len(merged_json)} chars", "info")
             changes = self._parse_extraction_answer(merged_json)
@@ -1318,6 +1497,14 @@ NEW MESSAGE:
                 f"{counts['merged']} merged",
                 "info",
             )
+            # Only the rows that really changed are checked.
+            written = counts["written"]
+            if self.valves.dependent_facts_check and written:
+                removed = await self._remove_dependent_facts(
+                    user_id, new_scrubbed["content"], written,
+                    {_fact_key(f): f for f in existing_facts}, request, user,
+                )
+                self._log(f"Dependent-facts check removed {removed} fact(s)", "info")
 
         except MemoryUpdateError:
             raise
@@ -1345,9 +1532,9 @@ NEW MESSAGE:
                 types[name] = heading.strip() or _type_title(name)
         return types
 
-    def _parse_extraction_answer(self, text: str) -> List[Any]:
-        """The change items in the extraction model's answer: {"facts": [...]}, with or without a code fence.
-        An answer of any other shape stores nothing and raises MemoryUpdateError."""
+    def _parse_json_object(self, text: str, model_id: Optional[str] = None) -> Dict[str, Any]:
+        """A model's answer as a JSON object, with or without a code fence. Anything else raises
+        MemoryUpdateError naming the model (the extraction model unless another id is given)."""
         cleaned = text.strip()
         if cleaned.startswith("```"):
             lines = cleaned.split("\n")
@@ -1357,12 +1544,17 @@ NEW MESSAGE:
         try:
             data = json.loads(cleaned)
         except json.JSONDecodeError as e:
-            self._log(f"Failed to parse merge JSON: {e}", "error")
-            raise self._model_failure("returned an answer that is not valid JSON") from e
+            self._log(f"The model's answer is not valid JSON: {e}", "error")
+            raise self._model_failure("returned an answer that is not valid JSON", model_id) from e
         if not isinstance(data, dict):
-            self._log("Merge result is not a JSON object - skipping store", "warning")
-            raise self._model_failure("returned an answer that is not a JSON object")
-        changes = data.get("facts", []) or []
+            self._log("The model's answer is not a JSON object", "warning")
+            raise self._model_failure("returned an answer that is not a JSON object", model_id)
+        return data
+
+    def _parse_extraction_answer(self, text: str) -> List[Any]:
+        """The change items in the extraction model's answer: {"facts": [...]}.
+        An answer of any other shape stores nothing and raises MemoryUpdateError."""
+        changes = self._parse_json_object(text).get("facts", []) or []
         if not isinstance(changes, list):
             self._log("Merge result 'facts' is not a list - skipping store", "warning")
             raise self._model_failure("returned an answer with no list of facts")
@@ -1747,7 +1939,7 @@ NEW MESSAGE:
                         request=__request__,
                     )
                 except MemoryUpdateError as e:
-                    await self._notify_error(__event_emitter__, __user__, SAVE_FAILED_NOTICE, str(e))
+                    await self._notify_error(__event_emitter__, __user__, e.notice, str(e))
 
         task = asyncio.create_task(run())
         self._bg_tasks.add(task)

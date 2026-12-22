@@ -1,4 +1,4 @@
-"""Offline test of the failure notifications in filter/user_memory_filter.py (v8.6): a memory update or a recall that
+"""Offline test of the failure notifications in filter/user_memory_filter.py (v8.8): a memory update or a recall that
 fails must reach the user as an error notification with the reason; a turn with nothing to store must not.
 The database, the extraction model and the user lookup are faked. No server, no model, no database.
 
@@ -49,26 +49,30 @@ async def main():
     async def resolve_user(self, user): return None
     applied = []
     async def apply(self, uid, changes, request, user):
-        applied.append(changes); return {"updated": 0, "added": len(changes), "removed": 0, "merged": 0, "skipped": 0}
+        applied.append(changes); return {"updated": 0, "added": len(changes), "removed": 0, "merged": 0, "written": []}
     mod.Filter._init_store = init_store; mod.Filter._search_facts = search
     mod.Filter._resolve_user = resolve_user; mod.Filter._apply_changes = apply
     real_call = mod.Filter._call_extraction_model
+    class NoModels:                                                              # the model table is not read: no controls
+        @staticmethod
+        async def get_model_by_id(model_id): return None
+    mod.Models = NoModels
 
     # --- the extraction model call: every failure raises with the model id and the reason
     f = new_filter(); f.valves.extraction_model_id = "memory-manager"
-    async def gcc_404(request, form_data, user, bypass_filter): raise RuntimeError("404: Model '' was not found")
+    async def gcc_404(request, form_data, user, bypass_filter, bypass_system_prompt): raise RuntimeError("404: Model '' was not found")
     mod.generate_chat_completion = gcc_404
     await expect_error(f._call_extraction_model("p"), "memory-manager", "failed", "404: Model '' was not found")
-    async def gcc_no_choices(request, form_data, user, bypass_filter): return {"choices": []}
+    async def gcc_no_choices(request, form_data, user, bypass_filter, bypass_system_prompt): return {"choices": []}
     mod.generate_chat_completion = gcc_no_choices
     await expect_error(f._call_extraction_model("p"), "memory-manager", "no choices")
-    async def gcc_empty(request, form_data, user, bypass_filter): return {"choices": [{"message": {"content": ""}}]}
+    async def gcc_empty(request, form_data, user, bypass_filter, bypass_system_prompt): return {"choices": [{"message": {"content": ""}}]}
     mod.generate_chat_completion = gcc_empty
     await expect_error(f._call_extraction_model("p"), "memory-manager", "empty answer")
-    async def gcc_stream(request, form_data, user, bypass_filter): return object()
+    async def gcc_stream(request, form_data, user, bypass_filter, bypass_system_prompt): return object()
     mod.generate_chat_completion = gcc_stream
     await expect_error(f._call_extraction_model("p"), "unexpected response")
-    async def gcc_ok(request, form_data, user, bypass_filter): return {"choices": [{"message": {"content": '{"facts": []}'}}]}
+    async def gcc_ok(request, form_data, user, bypass_filter, bypass_system_prompt): return {"choices": [{"message": {"content": '{"facts": []}'}}]}
     mod.generate_chat_completion = gcc_ok
     assert json.loads(await f._call_extraction_model("p")) == {"facts": []}
 
