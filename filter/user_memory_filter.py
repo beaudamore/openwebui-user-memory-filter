@@ -2,7 +2,7 @@
 title: User Memory
 author: beaudamore
 date: 2026-12-21
-version: 8.8
+version: 8.11
 license: MIT
 description: Per-user fact memory on PostgreSQL + pgvector. Inlet embeds the recent chat and gives the model the nearest facts, each with its sentiment, confidence and first/last stated dates, as a hidden tool result right after the latest user message (no relevance model); outlet saves that hidden tool result with the reply, so every later turn replays it unchanged and nothing shows in the chat bubble; a fact already recalled earlier in the chat is not sent again until it changes; then extracts fact changes in the background with the memory-manager model and de-duplicates by vector similarity. Embeddings come from Open WebUI's own configured embedding model. ADMIN: after changing the embedding model, restart Open WebUI; the filter checks the model once per start and then re-embeds every fact (reindex on change). PII: none, built-in regexes, or a local PII-Tracer server (valve pii_engine).
 required_open_webui_version: >= 0.13.3
@@ -68,7 +68,7 @@ DEPENDENTS_NEAREST_PER_CHANGE = 8
 DEPENDENTS_SYSTEM_PROMPT = """You check a user's stored facts for consistency after a change.
 
 You receive the USER MESSAGE, WHAT CHANGED in the stored facts because of it, and a numbered list of OTHER STORED FACTS.
-For each numbered fact decide: can it still be true now?
+For each numbered fact decide: can it still be true now, exactly as it is written?
 
 A fact is NO LONGER TRUE when it only makes sense if something the change denies were the case:
 - a plan, modification, accessory, purchase or goal for a thing the user turns out not to have, never had, or gave up on
@@ -76,6 +76,8 @@ A fact is NO LONGER TRUE when it only makes sense if something the change denies
 
 A fact STAYS when it can still be true: an opinion, something that happened in the past, the reason for a decision, or a fact that merely shares the topic.
 A fact that says the same thing as the change, in other words or under another name, STAYS.
+A fact marked [recorded as depending on ...] was stored as depending on the changed fact. If that fact was REMOVED, or CHANGED so that the dependency no longer holds, the marked fact is no longer true unless it plainly still makes sense on its own.
+A fact of which only a part is no longer true is listed too: a listed fact is not deleted here, it is handed back to be rewritten or removed.
 When you are not sure, the fact stays.
 
 Return ONLY this JSON, no markdown, no explanation:
@@ -91,7 +93,8 @@ class MemoryUpdateError(Exception):
         super().__init__(reason)
         self.notice = notice
 
-# A fact is a dict: {type, subject, value, sentiment, confidence, first_mentioned, last_updated},
+# A fact is a dict: {type, subject, value, sentiment, confidence, first_mentioned, last_updated,
+# first_model, last_model (the chat model it was told to), depends_on (the facts it only makes sense with)},
 # one row per fact in table user_facts, plus an `embedding` vector of "subject: value". The types that may be
 # stored, their headings and their order are the fact_types valve, which is also sent to the
 # extraction model with every call. Facts are unique per user on lower-cased (type, subject), which is how they are
@@ -274,6 +277,25 @@ def content_to_text(content: Any) -> str:
     return text
 
 
+def _change_links(change: Dict[str, Any]) -> Optional[List[tuple]]:
+    """The facts a change says it depends on, as _fact_key tuples, in order and without repeats.
+    None when the change has no usable "depends_on" list: the stored links are then kept.
+    An empty list clears them. Entries that are not {type, subject} texts are left out."""
+    links = change.get("depends_on")
+    if not isinstance(links, list):
+        return None
+    keys: List[tuple] = []
+    for link in links:
+        if not isinstance(link, dict):
+            continue
+        type_, subject = link.get("type"), link.get("subject")
+        if isinstance(type_, str) and type_.strip() and isinstance(subject, str) and subject.strip():
+            key = _fact_key(link)
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
 def _fact_key(fact: Dict[str, Any]) -> tuple:
     """Identity of a fact for upsert purposes: normalized type + subject."""
     return (
@@ -445,6 +467,10 @@ class Filter:
             default=list(PII_TRACER_MEMORY_LABELS),
             description="PII-Tracer labels treated as PII on the memory path. Default leaves out private_person and private_date, so names and birthdays can still be stored as identity facts, and other_pii, the model's catch-all, which redacts ordinary personal facts such as a body weight. Options: " + ", ".join(PII_TRACER_LABELS),
         )
+        pii_tracer_min_score: float = Field(
+            default=0.0, ge=0.0, le=1.0,
+            description="PII-Tracer gives a finding a score from 0 to 1. A finding below this score is ignored (logged, not acted on), in the pre-scrub and in the check of extracted facts; one without a usable score is always acted on. 0 = act on every finding. The log line of a blocked fact shows the score of each finding, which is how to pick a value.",
+        )
         pii_tracer_fallback: Literal["regex", "allow"] = Field(
             default="regex",
             description="When the PII-Tracer server is down, unset or times out: 'regex' = use the built-in patterns for this update, 'allow' = treat the text as clean.",
@@ -469,7 +495,7 @@ class Filter:
         )
         dependent_facts_check: bool = Field(
             default=True,
-            description="After an update that changed, added or removed a fact, ask a model one narrow question: which of the stored facts nearest to the changed fact can no longer be true? Those are removed (example: 'I never owned the truck' also removes the goal of fitting a towing package to it). One extra model call on turns where a fact changed, none on other turns. Facts in always_inject_types are never removed this way.",
+            description="After an update that changed, added or removed a fact, ask a model one narrow question: which of the stored facts nearest to the changed fact can no longer be true as written? Those are handed back to the extraction model, which removes each one or rewrites it to the part that is still true (example: 'I never owned the truck' also removes the goal of fitting a towing package to it). One extra model call on turns where a fact changed, a second one when a fact is handed back, none on other turns. A fact in always_inject_types is handed back only when it is recorded as depending on the changed fact.",
         )
         dependent_facts_model_id: str = Field(
             default="",
@@ -742,6 +768,17 @@ class Filter:
                         )
                         """
                     )
+                    # Added in v8.9. first_model / last_model: the chat model the user was talking to
+                    # when the fact was first stored and when it last changed (NULL for older rows).
+                    # depends_on: the facts this fact only makes sense with, [{"type", "subject"}, ...].
+                    await conn.execute(
+                        """
+                        ALTER TABLE user_facts
+                            ADD COLUMN IF NOT EXISTS first_model TEXT,
+                            ADD COLUMN IF NOT EXISTS last_model  TEXT,
+                            ADD COLUMN IF NOT EXISTS depends_on  JSONB NOT NULL DEFAULT '[]'
+                        """
+                    )
                     await conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS user_facts_meta (
@@ -818,7 +855,8 @@ class Filter:
 
     @staticmethod
     def _row_to_fact(row: tuple) -> Dict[str, Any]:
-        type_, subject, value, sentiment, confidence, first_mentioned, last_updated = row[:7]
+        (type_, subject, value, sentiment, confidence, first_mentioned, last_updated,
+         first_model, last_model, depends_on) = row[:10]
         fact = {
             "type": type_,
             "subject": subject,
@@ -827,12 +865,18 @@ class Filter:
             "confidence": confidence,
             "first_mentioned": first_mentioned.isoformat(),
             "last_updated": last_updated.isoformat(),
+            "first_model": first_model,
+            "last_model": last_model,
+            "depends_on": depends_on or [],
         }
-        if len(row) > 7:
-            fact["similarity"] = round(float(row[7]), 3)
+        if len(row) > 10:
+            fact["similarity"] = round(float(row[10]), 3)
         return fact
 
-    _FACT_COLS = "type, subject, value, sentiment, confidence, first_mentioned, last_updated"
+    _FACT_COLS = (
+        "type, subject, value, sentiment, confidence, first_mentioned, last_updated, "
+        "first_model, last_model, depends_on"
+    )
 
     async def _get_all_facts(self, user_id: str) -> List[Dict[str, Any]]:
         """All stored facts for the user, oldest first (empty list when none)."""
@@ -864,8 +908,31 @@ class Filter:
                     return len(await self._delete_facts(conn, __user__["id"], keys))
 
     @staticmethod
-    async def _delete_facts(conn: psycopg.AsyncConnection, user_id: str, keys: List[tuple]) -> List[Dict[str, Any]]:
-        """DELETE one row per (type, subject); returns the rows that went, as {type, subject, value}."""
+    def _links_json(keys: List[tuple]) -> str:
+        """Fact keys as the JSON stored in user_facts.depends_on."""
+        return json.dumps([{"type": t, "subject": s} for t, s in keys])
+
+    async def _unlink_dependents(
+        self, conn: psycopg.AsyncConnection, user_id: str, gone: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Take the link to the deleted row `gone` out of every fact that has one. Returns those
+        facts as {type, subject, value, depends_on_changed}: they were recorded as depending on it."""
+        link = self._links_json([(gone["type"], gone["subject"])])
+        cur = await conn.execute(
+            "UPDATE user_facts SET depends_on = COALESCE((SELECT jsonb_agg(e) FROM "
+            "jsonb_array_elements(depends_on) e WHERE e <> (%s::jsonb -> 0)), '[]'::jsonb) "
+            "WHERE user_id = %s AND depends_on @> %s::jsonb RETURNING type, subject, value",
+            (link, user_id, link),
+        )
+        return [
+            {"type": r[0], "subject": r[1], "value": r[2], "depends_on_changed": f"{gone['type']} / {gone['subject']}"}
+            for r in await cur.fetchall()
+        ]
+
+    async def _delete_facts(self, conn: psycopg.AsyncConnection, user_id: str, keys: List[tuple]) -> List[Dict[str, Any]]:
+        """DELETE one row per (type, subject). Returns the rows that went, as {type, subject,
+        value, dependents}; `dependents` are the facts that were linked to the row and have
+        just lost that link (see _unlink_dependents), so no fact keeps pointing at a deleted one."""
         removed: List[Dict[str, Any]] = []
         for type_, subject in keys:
             cur = await conn.execute(
@@ -873,7 +940,9 @@ class Filter:
                 "RETURNING type, subject, value",
                 (user_id, type_, subject),
             )
-            removed += [{"type": r[0], "subject": r[1], "value": r[2]} for r in await cur.fetchall()]
+            for r in await cur.fetchall():
+                row = {"type": r[0], "subject": r[1], "value": r[2]}
+                removed.append({**row, "dependents": await self._unlink_dependents(conn, user_id, row)})
         return removed
 
     async def _search_facts(
@@ -931,38 +1000,109 @@ class Filter:
             kept = kept[:limit]
         return always_facts + kept
 
-    async def _apply_changes(
-        self, user_id: str, changes: List[Dict[str, Any]], request: Any, user: Any
-    ) -> Dict[str, Any]:
-        """
-        Apply the extraction model's change list, one row per fact, in one transaction.
-
-        - Fact flagged removed (see _fact_marked_removed): DELETE by key.
-        - Otherwise the fact is embedded ("subject: value"). If no row has this exact
-          (type, subject) but a row of the same type is at least dedupe_threshold
-          similar, the change is applied to that row instead (merged).
-        - INSERT, or UPDATE value/sentiment/confidence/embedding when any differs.
-          An unchanged fact is not touched, so last_updated only moves when the fact did.
-        - Facts the model did not mention are left alone.
-        Returns the counts updated, added, removed, merged, and under "written" the rows that
-        really changed: {type, subject, value, action} with action added | updated | removed, the
-        subject as stored (after a merge) and, for a removal, the value that was deleted.
-        """
-        counts: Dict[str, Any] = {"updated": 0, "added": 0, "removed": 0, "merged": 0, "written": []}
+    @staticmethod
+    def _parse_changes(changes: List[Dict[str, Any]]) -> tuple:
+        """Split a change list (already checked by _usable_changes) into
+        upserts [(type, subject, value, sentiment, confidence)], removals [(type, subject)] and
+        links [(position in upserts, the keys that change depends on)]."""
         upserts: List[tuple] = []
         removals: List[tuple] = []
-        # Every item was checked by _usable_changes: text type and subject, and a text value
-        # unless it is a removal.
+        links: List[tuple] = []
         for fact in changes:
             type_, subject = _fact_key(fact)
             if _fact_marked_removed(fact):
                 removals.append((type_, subject))
                 continue
-            value = str(fact.get("value") or "").strip()
-            sentiment = str(fact.get("sentiment") or "").strip().lower() or None
-            confidence = _fact_confidence(fact)
-            upserts.append((type_, subject, value, sentiment, confidence))
+            keys = _change_links(fact)
+            if keys is not None:
+                links.append((len(upserts), keys))
+            upserts.append((
+                type_, subject, str(fact.get("value") or "").strip(),
+                str(fact.get("sentiment") or "").strip().lower() or None, _fact_confidence(fact),
+            ))
+        return upserts, removals, links
 
+    async def _merge_target(
+        self, conn: psycopg.AsyncConnection, user_id: str, type_: str, subject: str, vlit: str
+    ) -> Optional[str]:
+        """The subject of the stored fact a new (type, subject) should be merged into: no row has
+        this exact key, and the nearest row of the same type is at least dedupe_threshold similar.
+        None when the change keeps its own subject."""
+        if self.valves.dedupe_threshold >= 1:
+            return None
+        cur = await conn.execute(
+            "SELECT subject, 1 - (embedding <=> %s::vector) AS similarity FROM user_facts "
+            "WHERE user_id = %s AND type = %s AND subject <> %s AND embedding IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM user_facts e WHERE e.user_id = %s AND e.type = %s AND e.subject = %s) "
+            "ORDER BY embedding <=> %s::vector LIMIT 1",
+            (vlit, user_id, type_, subject, user_id, type_, subject, vlit),
+        )
+        near = await cur.fetchone()
+        if not near or float(near[1]) < self.valves.dedupe_threshold:
+            return None
+        self._log(f"Merging {type_}/{subject} into existing {type_}/{near[0]} (similarity {float(near[1]):.3f})", "info")
+        return near[0]
+
+    @staticmethod
+    async def _upsert_fact(
+        conn: psycopg.AsyncConnection, user_id: str, fact: tuple, vlit: str, chat_model: Optional[str]
+    ) -> Optional[str]:
+        """INSERT the fact (type, subject, value, sentiment, confidence), or UPDATE the row with
+        that key when value, sentiment or confidence differs. `chat_model` becomes first_model
+        on an INSERT and last_model on every write. Returns "added", "updated", or None when the
+        stored fact is identical and was not touched."""
+        cur = await conn.execute(
+            """
+            INSERT INTO user_facts
+                (user_id, type, subject, value, sentiment, confidence, embedding, first_model, last_model)
+            VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s, %s)
+            ON CONFLICT (user_id, type, subject) DO UPDATE
+                SET value        = EXCLUDED.value,
+                    sentiment    = EXCLUDED.sentiment,
+                    confidence   = EXCLUDED.confidence,
+                    embedding    = EXCLUDED.embedding,
+                    last_model   = COALESCE(EXCLUDED.last_model, user_facts.last_model),
+                    last_updated = now()
+                WHERE user_facts.value      IS DISTINCT FROM EXCLUDED.value
+                   OR user_facts.sentiment  IS DISTINCT FROM EXCLUDED.sentiment
+                   OR user_facts.confidence IS DISTINCT FROM EXCLUDED.confidence
+            RETURNING (xmax = 0) AS inserted
+            """,
+            (user_id, *fact, vlit, chat_model, chat_model),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return "added" if row[0] else "updated"
+
+    @staticmethod
+    def _no_counts() -> Dict[str, Any]:
+        """The result of _apply_changes when nothing was written."""
+        return {"updated": 0, "added": 0, "removed": 0, "merged": 0, "written": []}
+
+    async def _apply_changes(
+        self, user_id: str, changes: List[Dict[str, Any]], request: Any, user: Any,
+        chat_model: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Apply the extraction model's change list, one row per fact, in one transaction.
+
+        - Fact flagged removed (see _fact_marked_removed): DELETE by key (see _delete_facts).
+        - Otherwise the fact is embedded ("subject: value"), merged into a near-identical
+          stored fact of the same type when there is one (see _merge_target), and written
+          (see _upsert_fact). An unchanged fact is not touched, so last_updated only moves
+          when the fact did.
+        - `chat_model` is the model the user was talking to; it is stored with each write.
+        - A change with a "depends_on" list has its links stored (see _store_links).
+        - Facts the model did not mention are left alone.
+        Returns the counts updated, added, removed, merged, and under "written" the rows that
+        really changed: {type, subject, value, action} with action added | updated | removed, the
+        subject as stored (after a merge) and, for a removal, the value that was deleted and
+        the `dependents` that were linked to it.
+        """
+        counts = self._no_counts()
+        upserts, removals, links = self._parse_changes(changes)
+        stored_as: Dict[tuple, tuple] = {}   # key as the model gave it -> (type, subject) as stored
         vectors = (
             await self._embed(
                 [self._fact_text({"subject": u[1], "value": u[2]}) for u in upserts],
@@ -978,45 +1118,19 @@ class Filter:
                 counts["written"] += [{**row, "action": "removed"} for row in gone]
                 for (type_, subject, value, sentiment, confidence), vec in zip(upserts, vectors):
                     vlit = self._vec(vec)
-                    if self.valves.dedupe_threshold < 1:
-                        cur = await conn.execute(
-                            "SELECT subject, 1 - (embedding <=> %s::vector) AS similarity FROM user_facts "
-                            "WHERE user_id = %s AND type = %s AND subject <> %s AND embedding IS NOT NULL "
-                            "AND NOT EXISTS (SELECT 1 FROM user_facts e WHERE e.user_id = %s AND e.type = %s AND e.subject = %s) "
-                            "ORDER BY embedding <=> %s::vector LIMIT 1",
-                            (vlit, user_id, type_, subject, user_id, type_, subject, vlit),
-                        )
-                        near = await cur.fetchone()
-                        if near and float(near[1]) >= self.valves.dedupe_threshold:
-                            self._log(
-                                f"Merging {type_}/{subject} into existing {type_}/{near[0]} (similarity {float(near[1]):.3f})",
-                                "info",
-                            )
-                            subject = near[0]
-                            counts["merged"] += 1
-                    cur = await conn.execute(
-                        """
-                        INSERT INTO user_facts (user_id, type, subject, value, sentiment, confidence, embedding)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
-                        ON CONFLICT (user_id, type, subject) DO UPDATE
-                            SET value        = EXCLUDED.value,
-                                sentiment    = EXCLUDED.sentiment,
-                                confidence   = EXCLUDED.confidence,
-                                embedding    = EXCLUDED.embedding,
-                                last_updated = now()
-                            WHERE user_facts.value      IS DISTINCT FROM EXCLUDED.value
-                               OR user_facts.sentiment  IS DISTINCT FROM EXCLUDED.sentiment
-                               OR user_facts.confidence IS DISTINCT FROM EXCLUDED.confidence
-                        RETURNING (xmax = 0) AS inserted
-                        """,
-                        (user_id, type_, subject, value, sentiment, confidence, vlit),
+                    merged_into = await self._merge_target(conn, user_id, type_, subject, vlit)
+                    counts["merged"] += 1 if merged_into else 0
+                    stored_subject = merged_into or subject
+                    stored_as[(type_, subject)] = (type_, stored_subject)
+                    action = await self._upsert_fact(
+                        conn, user_id, (type_, stored_subject, value, sentiment, confidence), vlit, chat_model
                     )
-                    row = await cur.fetchone()
-                    if row is None:
+                    if action is None:
                         continue  # identical to the stored fact: not written
-                    action = "added" if row[0] else "updated"
                     counts[action] += 1
-                    counts["written"].append({"type": type_, "subject": subject, "value": value, "action": action})
+                    counts["written"].append({"type": type_, "subject": stored_subject, "value": value, "action": action})
+                for position, keys in links:
+                    await self._store_links(conn, user_id, stored_as[upserts[position][:2]], keys, stored_as)
         self._log(
             f"Applied changes for user {user_id[:8]}...: {counts['updated']} updated, "
             f"{counts['added']} added, {counts['removed']} removed, {counts['merged']} merged",
@@ -1024,8 +1138,59 @@ class Filter:
         )
         return counts
 
+    async def _store_links(
+        self, conn: psycopg.AsyncConnection, user_id: str, fact: tuple, keys: List[tuple],
+        stored_as: Dict[tuple, tuple],
+    ) -> None:
+        """Set the depends_on of `fact` ((type, subject) as stored) to the facts in `keys`
+        (_fact_key tuples as the model named them). A key is stored with the spelling of the
+        row it points at; one that names no stored fact of this user, or the fact itself, is
+        dropped. `stored_as` maps the keys of this update's own changes to their stored rows
+        (a change can be merged into another subject). last_updated does not move: a link is
+        not a statement by the user."""
+        targets: List[tuple] = []
+        for key in keys:
+            target = stored_as.get(key)
+            if target is None:
+                cur = await conn.execute(
+                    "SELECT type, subject FROM user_facts WHERE user_id = %s AND lower(type) = %s AND lower(subject) = %s LIMIT 1",
+                    (user_id, key[0], key[1]),
+                )
+                target = await cur.fetchone()
+            if target is None:
+                self._log(f"Link from {fact[0]}/{fact[1]} to unknown fact {key[0]}/{key[1]} dropped", "warning")
+            elif tuple(target) != tuple(fact) and tuple(target) not in targets:
+                targets.append(tuple(target))
+        await conn.execute(
+            "UPDATE user_facts SET depends_on = %s::jsonb WHERE user_id = %s AND type = %s AND subject = %s",
+            (self._links_json(targets), user_id, fact[0], fact[1]),
+        )
+
+    async def _linked_facts(self, user_id: str, written: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The facts recorded as depending on one of the `written` rows. Each carries
+        "depends_on_changed": the "type / subject" of the written row. For a removed row they
+        are the `dependents` the delete reported (their link is already gone); for an added
+        or updated row they are read from the table."""
+        linked: List[Dict[str, Any]] = []
+        kept = [row for row in written if row["action"] != "removed"]
+        for row in written:
+            linked += row.get("dependents") or []
+        if not kept:
+            return linked
+        async with await self._connect() as conn:
+            for row in kept:
+                cur = await conn.execute(
+                    f"SELECT {self._FACT_COLS} FROM user_facts WHERE user_id = %s AND depends_on @> %s::jsonb "
+                    "ORDER BY first_mentioned, type, subject",
+                    (user_id, self._links_json([(row["type"], row["subject"])])),
+                )
+                for r in await cur.fetchall():
+                    linked.append({**self._row_to_fact(r), "depends_on_changed": f"{row['type']} / {row['subject']}"})
+        return linked
+
     async def _apply_changes_with_longer_limits(
-        self, user_id: str, changes: List[Dict[str, Any]], request: Any, user: Any
+        self, user_id: str, changes: List[Dict[str, Any]], request: Any, user: Any,
+        chat_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         _apply_changes under each limit of APPLY_TIMEOUTS_SECONDS in turn. The write is one
@@ -1035,7 +1200,7 @@ class Filter:
         for limit in APPLY_TIMEOUTS_SECONDS:
             try:
                 return await asyncio.wait_for(
-                    self._apply_changes(user_id, changes, request, user), timeout=limit
+                    self._apply_changes(user_id, changes, request, user, chat_model), timeout=limit
                 )
             except asyncio.TimeoutError:
                 self._log(f"Writing the facts took longer than {limit} s - nothing written", "warning")
@@ -1044,10 +1209,14 @@ class Filter:
     async def _dependent_fact_candidates(
         self, user_id: str, written: List[Dict[str, Any]], request: Any, user: Any
     ) -> List[Dict[str, Any]]:
-        """The stored facts nearest to each written fact (DEPENDENTS_NEAREST_PER_CHANGE each),
-        without the written facts themselves and without always_inject_types facts."""
+        """The facts recorded as depending on a written fact (see _linked_facts), then the stored
+        facts nearest to each written fact (DEPENDENTS_NEAREST_PER_CHANGE each, without
+        always_inject_types facts); never the written facts themselves."""
         changed = {_fact_key(w) for w in written}
         found: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+        for fact in await self._linked_facts(user_id, written):
+            if _fact_key(fact) not in changed:
+                found.setdefault(_fact_key(fact), fact)
         for row in written:
             near = await self._search_facts(
                 user_id, self._fact_text(row), request, user, threshold=0.0, limit=DEPENDENTS_NEAREST_PER_CHANGE
@@ -1060,7 +1229,7 @@ class Filter:
 
     @staticmethod
     def _describe_written(row: Dict[str, Any], old: Optional[Dict[str, Any]]) -> str:
-        """One line of WHAT CHANGED for the dependent-facts check. `old` is the fact as it was, when known."""
+        """One line of WHAT CHANGED (see _changed_text). `old` is the fact as it was, when known."""
         name = f"{row.get('type')} / {row.get('subject')}"
         value = str(row.get("value") or "").strip()
         if row["action"] == "removed":
@@ -1072,14 +1241,14 @@ class Filter:
             return f'- CHANGED {name}: was "{old_value}", is now "{value}"'
         return f'- CHANGED {name}: is now "{value}"'
 
-    def _dependents_prompt(
-        self, message_text: str, written: List[Dict[str, Any]], before: Dict[tuple, Dict[str, Any]],
-        candidates: List[Dict[str, Any]],
-    ) -> str:
-        """The question of the dependent-facts check: the message, what changed, the numbered nearby facts."""
-        changed = "\n".join(self._describe_written(w, before.get(_fact_key(w))) for w in written)
+    @staticmethod
+    def _dependents_prompt(message_text: str, changed: str, candidates: List[Dict[str, Any]]) -> str:
+        """The question of the dependent-facts check: the message, what changed (see _changed_text),
+        the numbered nearby facts."""
         others = "\n".join(
-            f"{n}. {f.get('type')} / {f.get('subject')}: {f.get('value')}" for n, f in enumerate(candidates, 1)
+            f"{n}. {f.get('type')} / {f.get('subject')}: {f.get('value')}"
+            + (f" [recorded as depending on {f['depends_on_changed']}]" if f.get("depends_on_changed") else "")
+            for n, f in enumerate(candidates, 1)
         )
         return f"USER MESSAGE:\n{message_text}\n\nWHAT CHANGED:\n{changed}\n\nOTHER STORED FACTS:\n{others}"
 
@@ -1093,29 +1262,91 @@ class Filter:
             raise self._model_failure("returned no usable list of fact numbers", model_id)
         return [candidates[n - 1] for n in sorted(set(numbers))]
 
-    async def _remove_dependent_facts(
-        self, user_id: str, message_text: str, written: List[Dict[str, Any]],
-        before: Dict[tuple, Dict[str, Any]], request: Any, user: Any,
-    ) -> int:
+    def _changed_text(self, written: List[Dict[str, Any]], before: Dict[tuple, Dict[str, Any]]) -> str:
+        """WHAT CHANGED: one line per written row (see _describe_written)."""
+        return "\n".join(self._describe_written(w, before.get(_fact_key(w))) for w in written)
+
+    def _only_handed_back(self, items: List[Any], untrue: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        The items of a review answer that may be applied: changes to the facts in `untrue` (the
+        facts handed back), nothing else.
+        - A rewrite keeps the stored confidence, and the stored sentiment unless the answer
+          gives one: it is the same statement by the user, cut down, so it is not rated again
+          (and the confidence_floor valve cannot drop it).
+        - A removal is not applied when the same answer also rewrites that fact, or holds
+          anything about another fact: the model may have moved the still-true part to a fact
+          that is dropped here, and deleting the row would lose it. The fact then stays.
+        """
+        stored = {_fact_key(f): f for f in untrue}
+        handed = [i for i in items if isinstance(i, dict) and _fact_key(i) in stored]
+        other = len(items) - len(handed)
+        if other:
+            self._log(f"Dependent-facts check: {other} item(s) about facts that were not handed back dropped", "warning")
+        rewritten = {_fact_key(i) for i in handed if not _fact_marked_removed(i)}
+        kept: List[Dict[str, Any]] = []
+        for item in handed:
+            fact = stored[_fact_key(item)]
+            if not _fact_marked_removed(item):
+                confidence = fact.get("confidence")
+                kept.append({
+                    **item,
+                    "sentiment": item.get("sentiment") or fact.get("sentiment"),
+                    "confidence": item.get("confidence") if confidence is None else confidence,
+                })
+            elif other or _fact_key(item) in rewritten:
+                self._log(
+                    f"Dependent-facts check: removal of {fact.get('type')}/{fact.get('subject')} not applied "
+                    "(the same answer rewrites it or changes other facts)", "warning",
+                )
+            else:
+                kept.append(item)
+        return kept
+
+    async def _rewrite_untrue_facts(
+        self, user_id: str, new_message: Dict[str, str], changed: str, untrue: List[Dict[str, Any]],
+        request: Any, user: Any, chat_model: Optional[str],
+    ) -> Dict[str, Any]:
+        """
+        Hand the facts the dependent-facts check found untrue back to the memory manager: the
+        same call as a normal update (see _ask_memory_manager), with `untrue` as the only
+        EXISTING FACTS and `changed` as WHAT CHANGED. It removes a fact that is untrue as a
+        whole and rewrites one that is untrue in part, so the still-true part of a mixed fact
+        is kept. Only changes to the facts handed over are applied (see _only_handed_back); a
+        fact it returns nothing for stays as it is. Returns the counts of _apply_changes.
+        """
+        items = await self._ask_memory_manager(untrue, [], new_message, user, request, changed)
+        changes = await self._checked_changes(self._only_handed_back(items, untrue))
+        if not changes:
+            self._log("Dependent-facts check: the memory manager left the handed-back facts as they are", "info")
+            return self._no_counts()
+        return await self._apply_changes_with_longer_limits(user_id, changes, request, user, chat_model)
+
+    async def _review_dependent_facts(
+        self, user_id: str, new_message: Dict[str, str], written: List[Dict[str, Any]],
+        before: Dict[tuple, Dict[str, Any]], request: Any, user: Any, chat_model: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         The dependent-facts check (valve dependent_facts_check), run after `written` (the rows an
         update really changed, see _apply_changes) were stored: ask one model which of the stored
-        facts nearest to them can no longer be true, and remove those. `before` holds facts as
-        they were before the update, by _fact_key. Returns the number removed. Any failure raises
+        facts nearest to them can no longer be true as written, and hand those back to the
+        memory manager to be removed or rewritten (see _rewrite_untrue_facts). `new_message` is
+        the user's message ({role, content}); `before` holds facts as they were before the
+        update, by _fact_key. Returns the counts of what was then written. Any failure raises
         MemoryUpdateError under DEPENDENTS_FAILED_NOTICE: the update itself is already stored.
         """
         model_id = self.valves.dependent_facts_model_id.strip() or self.valves.extraction_model_id
         try:
             candidates = await self._dependent_fact_candidates(user_id, written, request, user)
             if not candidates:
-                return 0
+                return self._no_counts()
             self._log(f"Dependent-facts check: {len(written)} change(s), {len(candidates)} nearby fact(s)", "info")
+            changed = self._changed_text(written, before)
             answer = await self._within_model_time(
                 self._call_model(
                     model_id,
                     [
                         {"role": "system", "content": DEPENDENTS_SYSTEM_PROMPT},
-                        {"role": "user", "content": self._dependents_prompt(message_text, written, before, candidates)},
+                        {"role": "user", "content": self._dependents_prompt(new_message["content"], changed, candidates)},
                     ],
                     user, request, own_system_prompt=True,
                 ),
@@ -1124,15 +1355,13 @@ class Filter:
             untrue = self._untrue_facts(answer, candidates, model_id)
             if not untrue:
                 self._log("Dependent-facts check: every nearby fact can still be true", "info")
-                return 0
+                return self._no_counts()
             for fact in untrue:
-                self._log(f"Dependent-facts check: removing {fact.get('type')}/{fact.get('subject')}", "info")
-            counts = await self._apply_changes_with_longer_limits(
-                user_id,
-                [{"type": f.get("type"), "subject": f.get("subject"), "remove": True} for f in untrue],
-                request, user,
-            )
-            return counts["removed"]
+                self._log(
+                    f"Dependent-facts check: {fact.get('type')}/{fact.get('subject')} handed back to the memory manager",
+                    "info",
+                )
+            return await self._rewrite_untrue_facts(user_id, new_message, changed, untrue, request, user, chat_model)
         except MemoryUpdateError as e:
             raise MemoryUpdateError(str(e), notice=DEPENDENTS_FAILED_NOTICE) from e
         except Exception as e:
@@ -1323,8 +1552,8 @@ class Filter:
             )
         return self.valves.pii_tracer_fallback == "regex"
 
-    async def _pii_tracer_spans(self, text: str) -> List[Dict[str, Any]]:
-        """Spans {label, start, end, score} from the PII-Tracer server, limited to pii_tracer_labels. Raises on failure."""
+    async def _pii_tracer_request(self, text: str) -> List[Dict[str, Any]]:
+        """Every span {label, start, end, score} the PII-Tracer server finds in text. Raises on failure."""
         if not text or not text.strip():
             return []
         if not self.valves.pii_tracer_url.strip():
@@ -1336,21 +1565,69 @@ class Filter:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status}")
                 data = await resp.json()
-        wanted = set(self.valves.pii_tracer_labels)
-        return [s for s in data.get("spans", []) if s.get("label") in wanted]
+        return data.get("spans", [])
 
-    async def _pii_detect(self, text: str) -> List[Dict[str, str]]:
-        """Findings [{label, match}] in text with the configured engine. `match` is the PII itself and
-        never goes in a log line; callers report the label only."""
+    def _pii_spans_acted_on(self, text: str, spans: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The spans that count as PII: a label in pii_tracer_labels and, when pii_tracer_min_score
+        is above 0, a score of at least that. A span whose score is missing or not a number is
+        kept. A span left out for its score is logged (see _describe_pii_finding)."""
+        wanted = set(self.valves.pii_tracer_labels)
+        floor = self.valves.pii_tracer_min_score
+        kept: List[Dict[str, Any]] = []
+        for span in spans:
+            if span.get("label") not in wanted:
+                continue
+            finding = self._span_finding(text, span)
+            if floor > 0 and finding["score"] is not None and finding["score"] < floor:
+                self._log(
+                    f"PII-Tracer finding below pii_tracer_min_score ignored: {self._describe_pii_finding(finding)}", "info"
+                )
+                continue
+            kept.append(span)
+        return kept
+
+    async def _pii_tracer_spans(self, text: str) -> List[Dict[str, Any]]:
+        """The PII-Tracer spans in text that count as PII (see _pii_spans_acted_on). Raises on failure."""
+        return self._pii_spans_acted_on(text, await self._pii_tracer_request(text))
+
+    @classmethod
+    def _span_finding(cls, text: str, span: Dict[str, Any]) -> Dict[str, Any]:
+        """A PII-Tracer span as a finding (see _pii_finding); a score that is not a number counts as none."""
+        try:
+            score = float(span["score"])
+        except (KeyError, TypeError, ValueError):
+            score = None
+        return cls._pii_finding(span["label"], text[int(span["start"]):int(span["end"])], score)
+
+    @staticmethod
+    def _pii_finding(label: Any, match: str, score: Optional[float] = None) -> Dict[str, Any]:
+        """One PII finding: {label, match, score}. `match` is the PII itself; score is None for a regex finding."""
+        return {"label": str(label), "match": match, "score": score}
+
+    @staticmethod
+    def _describe_pii_finding(finding: Dict[str, Any]) -> str:
+        """A finding for a log line: its label, its score when it has one, and the shape of the
+        matched text (length and number of digits), never the text itself."""
+        match = finding["match"]
+        shape = f"{len(match)} chars, {sum(c.isdigit() for c in match)} digits"
+        if finding["score"] is None:
+            return f"{finding['label']} ({shape})"
+        return f"{finding['label']} (score {finding['score']:.2f}, {shape})"
+
+    def _pii_regex_findings(self, text: str) -> List[Dict[str, Any]]:
+        """Findings of the built-in patterns (pii_patterns_enabled) in text."""
+        return [self._pii_finding(p["label"], p["match"]) for p in detect_pii(text, self.valves.pii_patterns_enabled)]
+
+    async def _pii_detect(self, text: str) -> List[Dict[str, Any]]:
+        """Findings (see _pii_finding) in text with the configured engine. `match` is the PII itself
+        and never goes in a log line; callers report a finding with _describe_pii_finding."""
         if not self._pii_use_model():
-            return [{"label": p["label"], "match": p["match"]} for p in detect_pii(text, self.valves.pii_patterns_enabled)]
+            return self._pii_regex_findings(text)
         try:
             spans = await self._pii_tracer_spans(text)
         except Exception as e:  # connection, timeout, bad status, bad JSON
-            if self._pii_fallback(e):
-                return [{"label": p["label"], "match": p["match"]} for p in detect_pii(text, self.valves.pii_patterns_enabled)]
-            return []
-        return [{"label": str(s["label"]), "match": text[int(s["start"]):int(s["end"])]} for s in spans]
+            return self._pii_regex_findings(text) if self._pii_fallback(e) else []
+        return [self._span_finding(text, s) for s in spans]
 
     async def _pii_scrub(self, text: str) -> str:
         """text with every PII finding replaced by [REDACTED], with the configured engine."""
@@ -1369,14 +1646,15 @@ class Filter:
     async def _validate_fact(self, fact: Dict[str, Any]) -> Dict[str, Any]:
         """PII check of one extracted fact with the configured engine: its subject against
         the blocklist, its subject and value for PII. Returns {"clean": bool,
-        "blocked_reasons": [text]}; reasons name the kind of PII, never the matched text."""
+        "blocked_reasons": [text]}; reasons describe each finding (see _describe_pii_finding),
+        never the matched text."""
         subject = str(fact.get("subject", "") or "")
         value = str(fact.get("value", "") or "")
         reasons: List[str] = []
         if subject.lower().strip() in PII_SUBJECT_BLOCKLIST:
             reasons.append(f"Blocked subject: '{subject}'")
-        reasons.extend(f"{h['label']} detected in value" for h in await self._pii_detect(value))
-        reasons.extend(f"{h['label']} detected in subject" for h in await self._pii_detect(subject))
+        reasons.extend(f"{self._describe_pii_finding(h)} detected in value" for h in await self._pii_detect(value))
+        reasons.extend(f"{self._describe_pii_finding(h)} detected in subject" for h in await self._pii_detect(subject))
         return {"clean": not reasons, "blocked_reasons": reasons}
 
     async def _filter_facts_pii(self, facts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1403,10 +1681,12 @@ class Filter:
         new_message: Dict[str, str],
         user: Optional[Dict[str, Any]] = None,
         request: Optional[Any] = None,
+        chat_model: Optional[str] = None,
     ):
         """
         Ask the extraction model which facts change because of `new_message`
-        and apply those changes row by row (see _apply_changes).
+        and apply those changes row by row (see _apply_changes). `chat_model` is the id of
+        the model the user was talking to; it is stored with the facts this turn writes.
         Runs in the background after the reply (see outlet).
         Raises MemoryUpdateError when a step fails; "nothing to store" is not a failure.
         """
@@ -1435,59 +1715,15 @@ class Filter:
                 threshold=0.0, limit=self.valves.max_memories,
             )
 
-            def _for_prompt(f: Dict[str, Any]) -> Dict[str, Any]:
-                out = {"type": f.get("type"), "subject": f.get("subject"), "value": f.get("value")}
-                if f.get("sentiment"):
-                    out["sentiment"] = f["sentiment"]
-                stated = self._local_date(f.get("last_updated"))
-                if stated:
-                    out["last_updated"] = stated
-                return out
-
-            # Local date of the server (honours the container's TZ), so "this year"
-            # and "last month" resolve the way the user means them.
-            # The model is told the types of the fact_types valve on every call, so the valve is
-            # the one place they are set; the model's own prompt only explains what they mean.
-            merge_prompt = f"""ALLOWED TYPES: {", ".join(self._fact_types()) or "any"}
-
-TODAY: {datetime.now().astimezone().strftime("%Y-%m-%d")}
-
-EXISTING FACTS:
-{json.dumps([_for_prompt(f) for f in existing_facts], indent=2)}
-
-EARLIER MESSAGES (context only, already processed):
-{json.dumps(earlier_scrubbed, indent=2)}
-
-NEW MESSAGE:
-{json.dumps(new_scrubbed, indent=2)}"""
-
-            merged_json = await self._within_model_time(
-                self._call_extraction_model(merge_prompt, user=user, request=request)
+            changes = await self._checked_changes(
+                await self._ask_memory_manager(existing_facts, earlier_scrubbed, new_scrubbed, user, request)
             )
-            # The reply holds the user's facts and has not been PII-checked yet: length only.
-            self._log(f"Merge model returned {len(merged_json)} chars", "info")
-            changes = self._parse_extraction_answer(merged_json)
-            self._log(f"Merge model returned {len(changes)} change(s)", "info")
-            changes = self._usable_changes(changes)
-
-            if self._pii_enabled() and changes:
-                # A removal stores nothing, so it is not PII-checked: a fact with a blocked
-                # subject ("forget my passport") must still be removable.
-                removals = [c for c in changes if _fact_marked_removed(c)]
-                to_store = [c for c in changes if not _fact_marked_removed(c)]
-                checked = await self._filter_facts_pii(to_store)
-                if len(to_store) - len(checked) > 0:
-                    self._log(
-                        f"PII post-validation: blocked {len(to_store) - len(checked)} fact(s) containing PII",
-                        "warning",
-                    )
-                changes = removals + checked
 
             if not changes:
                 self._log("No changes - skipping store", "info")
                 return
 
-            counts = await self._apply_changes_with_longer_limits(user_id, changes, request, user)
+            counts = await self._apply_changes_with_longer_limits(user_id, changes, request, user, chat_model)
             if not (counts["updated"] or counts["added"] or counts["removed"]):
                 self._log(f"No changes to facts ({len(existing_facts)} candidates unchanged)", "info")
                 return
@@ -1500,11 +1736,14 @@ NEW MESSAGE:
             # Only the rows that really changed are checked.
             written = counts["written"]
             if self.valves.dependent_facts_check and written:
-                removed = await self._remove_dependent_facts(
-                    user_id, new_scrubbed["content"], written,
-                    {_fact_key(f): f for f in existing_facts}, request, user,
+                reviewed = await self._review_dependent_facts(
+                    user_id, new_scrubbed, written,
+                    {_fact_key(f): f for f in existing_facts}, request, user, chat_model,
                 )
-                self._log(f"Dependent-facts check removed {removed} fact(s)", "info")
+                self._log(
+                    f"Dependent-facts check: {reviewed['removed']} fact(s) removed, {reviewed['updated']} rewritten",
+                    "info",
+                )
 
         except MemoryUpdateError:
             raise
@@ -1520,6 +1759,76 @@ NEW MESSAGE:
 
             self._log(f"State update traceback: {traceback.format_exc()}", "error")
             raise MemoryUpdateError(f"{type(e).__name__}: {e}") from e
+
+    def _fact_for_prompt(self, f: Dict[str, Any]) -> Dict[str, Any]:
+        """A stored fact as the extraction model is shown it under EXISTING FACTS."""
+        out = {"type": f.get("type"), "subject": f.get("subject"), "value": f.get("value")}
+        if f.get("sentiment"):
+            out["sentiment"] = f["sentiment"]
+        stated = self._local_date(f.get("last_updated"))
+        if stated:
+            out["last_updated"] = stated
+        if f.get("depends_on"):
+            out["depends_on"] = f["depends_on"]
+        return out
+
+    def _extraction_prompt(
+        self, existing_facts: List[Dict[str, Any]], earlier: List[Dict[str, str]], new_message: Dict[str, str],
+        already_stored: str = "",
+    ) -> str:
+        """
+        The user message of an extraction call. TODAY is the local date of the server (honours
+        the container's TZ), so "this year" and "last month" resolve the way the user means
+        them. The types of the fact_types valve are sent on every call, so the valve is the one
+        place they are set; the model's own prompt only explains what they mean.
+        `already_stored` (see _changed_text) makes it a review call: the message was already
+        processed, and EXISTING FACTS holds the facts handed back by the dependent-facts check.
+        """
+        parts = [
+            f"ALLOWED TYPES: {', '.join(self._fact_types()) or 'any'}",
+            f"TODAY: {datetime.now().astimezone().strftime('%Y-%m-%d')}",
+            "EXISTING FACTS:\n" + json.dumps([self._fact_for_prompt(f) for f in existing_facts], indent=2),
+            "EARLIER MESSAGES (context only, already processed):\n" + json.dumps(earlier, indent=2),
+            "NEW MESSAGE:\n" + json.dumps(new_message, indent=2),
+        ]
+        if already_stored:
+            parts.append("WHAT CHANGED (already stored from the NEW MESSAGE):\n" + already_stored)
+        return "\n\n".join(parts)
+
+    async def _ask_memory_manager(
+        self, existing_facts: List[Dict[str, Any]], earlier: List[Dict[str, str]], new_message: Dict[str, str],
+        user: Any, request: Any, already_stored: str = "",
+    ) -> List[Any]:
+        """One call to the extraction model (see _extraction_prompt for the arguments); returns
+        the change items of its answer as it gave them, unchecked (see _parse_extraction_answer)."""
+        answer = await self._within_model_time(
+            self._call_extraction_model(
+                self._extraction_prompt(existing_facts, earlier, new_message, already_stored),
+                user=user, request=request,
+            )
+        )
+        # The answer holds the user's facts and has not been PII-checked yet: length only.
+        self._log(f"Merge model returned {len(answer)} chars", "info")
+        changes = self._parse_extraction_answer(answer)
+        self._log(f"Merge model returned {len(changes)} change(s)", "info")
+        return changes
+
+    async def _checked_changes(self, items: List[Any]) -> List[Dict[str, Any]]:
+        """The usable, PII-checked changes among the items of an answer (see _usable_changes).
+        A removal stores nothing, so it is not PII-checked: a fact with a blocked subject
+        ("forget my passport") must still be removable."""
+        changes = self._usable_changes(items)
+        if not (self._pii_enabled() and changes):
+            return changes
+        removals = [c for c in changes if _fact_marked_removed(c)]
+        to_store = [c for c in changes if not _fact_marked_removed(c)]
+        checked = await self._filter_facts_pii(to_store)
+        if len(to_store) - len(checked) > 0:
+            self._log(
+                f"PII post-validation: blocked {len(to_store) - len(checked)} fact(s) containing PII",
+                "warning",
+            )
+        return removals + checked
 
     def _fact_types(self) -> Dict[str, str]:
         """type -> heading, in the order of the fact_types valve (entries `type` or
@@ -1685,11 +1994,29 @@ NEW MESSAGE:
         except (TypeError, ValueError):
             return ""
 
+    @staticmethod
+    def _told_to(f: Dict[str, Any]) -> List[str]:
+        """The chat model(s) a fact was told to, as fact_line details; nothing for a fact stored before v8.9."""
+        first, last = f.get("first_model"), f.get("last_model")
+        if first and last and first != last:
+            return [f"first told to {first}", f"last told to {last}"]
+        if first:
+            return [f"told to {first}"]
+        # A fact stored before v8.9 and changed since: the model it was first told to is unknown.
+        return [f"last told to {last}"] if last else []
+
+    @staticmethod
+    def _depends_on_text(f: Dict[str, Any]) -> List[str]:
+        """The facts a fact depends on, as a fact_line detail."""
+        names = [_type_title(str(d.get("subject", ""))) for d in f.get("depends_on") or [] if isinstance(d, dict)]
+        return [f"depends on {', '.join(n for n in names if n)}"] if any(names) else []
+
     def fact_line(self, f: Dict[str, Any]) -> str:
         """One fact as the model sees it. Every stored value is shown: subject, value,
-        sentiment, confidence, and the dates it was first and last stated, so the chat
-        model can tell a fact from last night apart from one from last year and a firm
-        fact from a tentative one."""
+        sentiment, confidence, the dates it was first and last stated, the chat model(s) it
+        was told to, and the facts it depends on, so the chat model can tell a fact from
+        last night apart from one from last year, a firm fact from a tentative one, and a
+        fact told to itself from one told to another model."""
         subject = str(f.get("subject", "")).replace("_", " ").title()
         value = f.get("value", "")
         details = []
@@ -1703,6 +2030,7 @@ NEW MESSAGE:
         last = self._local_date(f.get("last_updated"))
         if last:
             details.append(f"last stated {last}")
+        details += self._told_to(f) + self._depends_on_text(f)
         suffix = f" ({', '.join(details)})" if details else ""
         return f"  - {subject}: {value}{suffix}"
 
@@ -1720,7 +2048,7 @@ NEW MESSAGE:
         today = datetime.now().astimezone().strftime("%Y-%m-%d")
         parts = [
             f"=== USER MEMORY PROFILE (today is {today}; each fact shows its sentiment, the confidence it "
-            "was recorded with (0 to 1), and the dates it was first and last stated; words like "
+            "was recorded with (0 to 1), the dates it was first and last stated, and where known the chat model it was told to and the fact it depends on; words like "
             "'this morning' or 'yesterday' inside a fact refer to its last stated date, not to today"
             + ("; these facts are new or changed: a changed fact replaces its earlier version, and the other facts recalled earlier in this chat still apply" if partial else "")
             + ") ==="
@@ -1895,6 +2223,7 @@ NEW MESSAGE:
         __event_emitter__: Optional[Callable[[Any], Awaitable[None]]] = None,
         __user__: Optional[Dict[str, Any]] = None,
         __request__: Optional[Request] = None,
+        __model__: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Outlet: save the recalled facts with the reply (hidden tool result), then start
@@ -1927,6 +2256,9 @@ NEW MESSAGE:
 
         user_obj = await self._resolve_user(__user__)
 
+        # The model the user was talking to, stored with the facts this turn writes.
+        chat_model = str((__model__ or {}).get("id") or body.get("model") or "").strip() or None
+
         async def run():
             async with self._user_lock(user_id):
                 try:
@@ -1937,6 +2269,7 @@ NEW MESSAGE:
                         new_message,
                         user=user_obj,
                         request=__request__,
+                        chat_model=chat_model,
                     )
                 except MemoryUpdateError as e:
                     await self._notify_error(__event_emitter__, __user__, e.notice, str(e))

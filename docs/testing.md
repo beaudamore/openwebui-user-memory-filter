@@ -53,13 +53,23 @@ docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_model_control
 ```
 
 ## Dependent-facts check offline test
-`tests/test_dependent_facts.py` fakes the database and both model calls and checks the second pass: on by
+`tests/test_dependent_facts.py` fakes the database and the three model calls and checks the second pass: on by
 default, asked only after a change, on the right model, with the changed fact described and the nearby facts numbered, the
-named facts removed, and every failure reported as "saved, but ... NOT checked" with the first pass left stored. Same way to run:
+named facts handed back to the memory manager alone with what changed, its removal or rewrite applied, a change to any other fact dropped, the stored confidence and sentiment kept on a rewrite, a removal held back when the answer also touches other facts, and every failure reported as "saved, but ... NOT checked" with the first pass left stored. Same way to run:
 
 ```
 docker cp filter/user_memory_filter.py open-webui:/tmp/ && docker cp tests/test_dependent_facts.py open-webui:/tmp/
 docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_dependent_facts.py /tmp/user_memory_filter.py   # ends with OK: dependent facts
+```
+
+## Fact fields offline test
+`tests/test_fact_links.py` checks the pure parts of the chat-model and `depends_on` fields: which links a change carries,
+how a stored row becomes a fact, and how a recalled fact shows the model it was told to and the fact it depends on. The SQL
+that stores and reads the links has no offline test; it runs for the first time in a live turn. Same way to run:
+
+```
+docker cp filter/user_memory_filter.py open-webui:/tmp/ && docker cp tests/test_fact_links.py open-webui:/tmp/
+docker exec -e PYTHONPATH=/app/backend open-webui python /tmp/test_fact_links.py /tmp/user_memory_filter.py   # ends with OK: fact links
 ```
 
 ## Watch it work

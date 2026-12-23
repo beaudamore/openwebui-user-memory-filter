@@ -7,7 +7,7 @@ The filter shows an error notification whenever it fails, whatever the `show_sta
 | Notification starts with | Meaning |
 |---|---|
 | `Memory: nothing was saved from this message: ...` | The background update after the reply failed. No fact was written for that message. |
-| `Memory: saved, but the facts that depend on the change were NOT checked: ...` | The update was stored; the dependent-facts check after it failed (valve `dependent_facts_check`). No dependent fact was removed. |
+| `Memory: saved, but the facts that depend on the change were NOT checked: ...` | The update was stored; the dependent-facts check after it, or the memory manager's review of the facts it handed back, failed (valve `dependent_facts_check`). No dependent fact was removed or rewritten. |
 | `Memory: your memories were NOT loaded for this message: ...` | Recall failed before the reply. The model answered without your stored facts. |
 
 For an admin, the text after the colon is the reason. Other users are told to ask their administrator, because the reason can
@@ -48,7 +48,10 @@ makes that call fail, and the filter skips the memory update for that turn witho
 
 Check the log for `PII pre-scrub ... redacted PII in message` on that turn: the PII engine replaced part of the message
 before the extraction model saw it. With `pii_tracer`, the labels acted on are the `pii_tracer_labels` valve
-(see [pii-protection.md](pii-protection.md)). Also check `confidence_floor` and `fact_types`: the log line
+(see [pii-protection.md](pii-protection.md)). A fact the model extracted and the PII check then dropped is logged as
+`PII filter: PII blocked in a <type> fact: <label> (score 0.62, 12 chars, 4 digits) detected in value`: the label,
+PII-Tracer's score and the shape of the matched text, never the text (a finding of the regex engine has no score: `<label> (12 chars, 10 digits)`). When such hits are false, raise
+`pii_tracer_min_score` above their scores. Also check `confidence_floor` and `fact_types`: the log line
 `Skipped change item(s) from the model` says how many items were dropped and why.
 
 **Existing facts disappear after a chat**

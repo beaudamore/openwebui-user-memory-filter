@@ -48,7 +48,8 @@ openwebui-user-memory-filter/
 │   ├── test_pii_engine.py       # Offline test of the PII engines and one background update
 │   ├── test_failure_notices.py  # Offline test: every failure reaches the chat as an error notification
 │   ├── test_model_controls.py   # Offline test: the extraction model's controls (Thinking) reach its request
-│   └── test_dependent_facts.py  # Offline test: the dependent-facts check (valve dependent_facts_check)
+│   ├── test_dependent_facts.py  # Offline test: the dependent-facts check (valve dependent_facts_check)
+│   └── test_fact_links.py       # Offline test: the chat-model and depends_on fields of a fact
 └── docs/                        # One file per subject, see Documentation below
 ```
 

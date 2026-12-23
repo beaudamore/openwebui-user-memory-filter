@@ -48,7 +48,7 @@ async def main():
     async def search(self, uid, text, request, user, threshold, limit): return []
     async def resolve_user(self, user): return None
     applied = []
-    async def apply(self, uid, changes, request, user):
+    async def apply(self, uid, changes, request, user, chat_model=None):
         applied.append(changes); return {"updated": 0, "added": len(changes), "removed": 0, "merged": 0, "written": []}
     mod.Filter._init_store = init_store; mod.Filter._search_facts = search
     mod.Filter._resolve_user = resolve_user; mod.Filter._apply_changes = apply
@@ -92,19 +92,19 @@ async def main():
     answers["text"] = '```json\n{"facts": [{"type": "status", "subject": "dog", "value": "Rex is sick"}]}\n```'
     await update()
     assert applied and applied[-1][0]["subject"] == "dog", applied
-    async def apply_boom(self, uid, changes, request, user): raise RuntimeError("connection refused")
+    async def apply_boom(self, uid, changes, request, user, chat_model=None): raise RuntimeError("connection refused")
     mod.Filter._apply_changes = apply_boom
     await expect_error(update(), "RuntimeError", "connection refused")
     # the write gets each limit in turn: all three run out -> one error naming the last limit
     limits = mod.APPLY_TIMEOUTS_SECONDS; assert limits == (60, 180, 360), limits
     attempts = []
-    async def apply_slow(self, uid, changes, request, user): attempts.append(1); await asyncio.sleep(5)
+    async def apply_slow(self, uid, changes, request, user, chat_model=None): attempts.append(1); await asyncio.sleep(5)
     mod.Filter._apply_changes = apply_slow; mod.APPLY_TIMEOUTS_SECONDS = (0.02, 0.04, 0.06)
     await expect_error(update(), "writing the facts took longer than 0.06 s")
     assert len(attempts) == 3, attempts
     # too slow for the first two limits, in time for the third -> stored, no error
     attempts.clear(); before = len(applied)
-    async def apply_third(self, uid, changes, request, user):
+    async def apply_third(self, uid, changes, request, user, chat_model=None):
         attempts.append(1)
         if len(attempts) < 3: await asyncio.sleep(5)
         return await apply(self, uid, changes, request, user)

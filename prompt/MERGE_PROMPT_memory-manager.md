@@ -66,6 +66,20 @@ A fact changes because of the NEW MESSAGE when the message makes it untrue, even
 - A fact about X that is still true without X stays: an opinion of it, having looked at or tried it, the reason for not getting it
 - Writing the correction into one fact is not enough while another existing fact still says the opposite
 
+REVIEW REQUEST (only when the message has a WHAT CHANGED section):
+The NEW MESSAGE was already processed and the changes listed under WHAT CHANGED are already stored. EXISTING FACTS now holds only facts that a check found can no longer be true as they are written. Decide each one on its own:
+- Nothing in the fact is still true -> return it with "remove": true
+- Part of the fact is still true -> return it with the SAME type and subject and a value that keeps only the still-true part, in the fact's own wording. Do not add anything the fact did not already say, and never move the still-true part to a different subject
+  - Fact "finished the move to Austin; the dog is still sick from the trip"; WHAT CHANGED says the dog has recovered -> return the fact with value "finished the move to Austin"
+- The whole fact is still true after all -> return nothing for it
+Return no new facts and nothing about the facts under WHAT CHANGED. Rules 7 and 8 (passing states) do not apply to a review request: decide each fact only by what WHAT CHANGED makes untrue.
+
+DEPENDS ON (optional field of a new or updated fact):
+- When a fact only makes sense because of another fact, add "depends_on" with the type and subject of that other fact, copied exactly from EXISTING FACTS or from another fact in your answer. Typical cases: a plan, modification, accessory or goal for a thing the user owns; a detail of a job, a home, a relationship or a project
+  - Existing ownership fact with subject "boat"; NEW MESSAGE "I want to fit a new outboard motor to the boat" -> the new goal carries "depends_on": [{"type": "ownership", "subject": "boat"}]
+- Leave "depends_on" out when the fact stands on its own. Sharing a topic is not depending: an opinion about boats does not depend on owning one
+- An existing fact shows its stored "depends_on". When you update such a fact, leave "depends_on" out to keep those links, or send the new list to replace them ([] removes them)
+
 META-MEMORY COMMANDS (user editing their memory):
 - "Forget X" / "Delete X" / "Remove X from memory" -> return EVERY existing fact that matches X with "remove": true
   ("forget my cars" matches every vehicle fact; "forget my family" matches every relationship fact about family)
